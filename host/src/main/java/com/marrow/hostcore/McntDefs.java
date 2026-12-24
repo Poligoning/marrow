@@ -377,7 +377,10 @@ public final class McntDefs {
         ContainerTransfer.CHANNEL,
         VersionPolicy.HANDSHAKE_CHANNEL,
         WorldIdentity.CHANNEL,
-        BulkNetScheduler.CHANNEL
+        BulkNetScheduler.CHANNEL,
+        PackSyncCodec.CHANNEL_PACK_SYNC,
+        PackSyncCodec.CHANNEL_CFG_SYNC,
+        PackSyncCodec.CHANNEL_XRAY
     );
 
     private static final ConcurrentHashMap<Integer, ItemDef88> ITEM_DEFS = new ConcurrentHashMap<>();

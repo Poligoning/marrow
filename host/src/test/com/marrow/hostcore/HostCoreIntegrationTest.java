@@ -1643,16 +1643,41 @@ public final class HostCoreIntegrationTest {
         int[] elems = new int[16];
         long[] lens = new long[16];
 
-        if (mvmap != null) {
-            byte[] bin = new byte[32 + mvmap.length];
-            Xxh64.putLe32(bin, 0, 1);
-            Xxh64.putLe32(bin, 16, HostCoreRuntime.FOURCC_MMAP);
-            Xxh64.putLe32(bin, 20, 32);
-            Xxh64.putLe32(bin, 24, mvmap.length);
-            System.arraycopy(mvmap, 0, bin, 32, mvmap.length);
+        if (mvmap != null || mcnt != null) {
+            byte[] ver = VersionPolicy.MARROW_VERSION.getBytes(StandardCharsets.UTF_8);
+            ByteBuffer mmet = ByteBuffer.allocate(VersionPolicy.MMET_HEADER_BYTES + ver.length)
+                .order(ByteOrder.LITTLE_ENDIAN);
+            mmet.putInt(0, VersionPolicy.FOURCC_MMET);
+            mmet.putInt(4, VersionPolicy.MMET_FORMAT_VERSION);
+            mmet.putInt(8, HostAbi.MC_26_1_2);
+            mmet.putInt(12, VersionPolicy.BMOD_ABI_VERSION);
+            mmet.putInt(16, 3);
+            mmet.putInt(20, VersionPolicy.NET_ABI_VERSION);
+            mmet.putLong(24, VersionPolicy.SDK_SCHEMA_HASH);
+            mmet.putLong(32, 0L);
+            mmet.putInt(40, VersionPolicy.dataVersionForMc(HostAbi.MC_26_1_2));
+            mmet.putInt(44, ver.length);
+            mmet.position(VersionPolicy.MMET_HEADER_BYTES);
+            mmet.put(ver);
+            byte[] mmetBytes = mmet.array();
+            int entries = mvmap != null ? 2 : 1;
+            int mmetOff = 16 + entries * 16;
+            int mvOff = mmetOff + mmetBytes.length;
+            byte[] bin = new byte[mvOff + (mvmap != null ? mvmap.length : 0)];
+            Xxh64.putLe32(bin, 0, entries);
+            Xxh64.putLe32(bin, 16, VersionPolicy.FOURCC_MMET);
+            Xxh64.putLe32(bin, 20, mmetOff);
+            Xxh64.putLe32(bin, 24, mmetBytes.length);
+            System.arraycopy(mmetBytes, 0, bin, mmetOff, mmetBytes.length);
+            if (mvmap != null) {
+                Xxh64.putLe32(bin, 32, HostCoreRuntime.FOURCC_MMAP);
+                Xxh64.putLe32(bin, 36, mvOff);
+                Xxh64.putLe32(bin, 40, mvmap.length);
+                System.arraycopy(mvmap, 0, bin, mvOff, mvmap.length);
+            }
             pad64(out);
             offGran[HostCoreRuntime.SECT_BIN_TABLES] = out.size() >>> 6;
-            elems[HostCoreRuntime.SECT_BIN_TABLES] = bin.length;
+            elems[HostCoreRuntime.SECT_BIN_TABLES] = entries;
             lens[HostCoreRuntime.SECT_BIN_TABLES] = bin.length;
             out.write(bin, 0, bin.length);
         }

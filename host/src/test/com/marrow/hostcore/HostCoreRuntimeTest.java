@@ -89,6 +89,8 @@ public final class HostCoreRuntimeTest {
             testChunkGenEntityTickAndWorldSeed(tmp);
             testSurvivalBlockInteractAndSaveLifecycle(tmp);
             testComponentSerializerBindingAndEpoch(tmp);
+            testPackSyncCodecRoundTripBoundsAndFuzz();
+            testHostSpineCompatFfmMountCliAndControls(tmp);
             System.out.println("[HostCoreRuntimeTest] PASS (" + passed + " checks)");
         } finally {
             deleteRecursive(tmp);
@@ -341,6 +343,8 @@ public final class HostCoreRuntimeTest {
         private long nextAddr = 0x20000000L;
         private final Map<Long, HeapRegion> regions = new LinkedHashMap<Long, HeapRegion>();
         final Map<String, String> configs = Collections.synchronizedMap(new LinkedHashMap<String, String>());
+        final Map<String, byte[]> configBytes = Collections.synchronizedMap(new LinkedHashMap<String, byte[]>());
+        final Map<Long, String> mappedClots = Collections.synchronizedMap(new LinkedHashMap<Long, String>());
         final List<String> configOrder = new CopyOnWriteArrayList<String>();
         final List<Long> dispatchedHooks = new CopyOnWriteArrayList<Long>();
         final AtomicInteger setConfigCalls = new AtomicInteger();
@@ -422,6 +426,7 @@ public final class HostCoreRuntimeTest {
         }
         @Override public void onResize(long frameAddr, int width, int height) {}
         @Override public long mmapClot(long slot, String clotPath) {
+            mappedClots.put(Long.valueOf(slot), clotPath);
             Runnable cb = onMmapClot;
             if (cb != null) {
                 cb.run();
@@ -437,6 +442,16 @@ public final class HostCoreRuntimeTest {
                 return rejectConfigRc;
             }
             configs.put(key, val);
+            return 0;
+        }
+        @Override public int setConfigBytes(long flags, String key, byte[] val) {
+            setConfigCalls.incrementAndGet();
+            configOrder.add(key);
+            String rk = rejectConfigKey;
+            if (rk != null && rk.equals(key)) {
+                return rejectConfigRc;
+            }
+            configBytes.put(key, val == null ? new byte[0] : val.clone());
             return 0;
         }
         @Override public synchronized long query(long kind, long arg, long outAddr, long outCap) {
@@ -1507,7 +1522,7 @@ public final class HostCoreRuntimeTest {
         mmet.putInt(12, VersionPolicy.BMOD_ABI_VERSION);
         mmet.putInt(16, 3);
         mmet.putInt(20, VersionPolicy.NET_ABI_VERSION);
-        mmet.putLong(24, 0x8609CD4896C848AFL);
+        mmet.putLong(24, VersionPolicy.SDK_SCHEMA_HASH);
         mmet.putLong(32, requiredPackHash);
         mmet.putInt(40, 5141);
         mmet.putInt(44, ver.length);
@@ -1569,13 +1584,16 @@ public final class HostCoreRuntimeTest {
             checkEq(20, rt.mountClots(first20), "mountClots mounts all 20 .clot files");
             checkEq(20, rt.mountedClotCount(), "mountedClotCount == 20");
             checkEq(20, rt.discoveredClotCount(), "discoveredClotCount == 20");
-            checkEq(first20.get(0).toAbsolutePath().toString(), b.configs.get("clot_path"), "slot 0 uses clot_path");
-            checkEq(first20.get(19).toAbsolutePath().toString(), b.configs.get("clot_path.19"), "slot 19 uses clot_path.19");
+            checkEq(first20.get(0).toAbsolutePath().toString(), b.mappedClots.get(0L), "slot 0 mapped via mmapClot");
+            checkEq(first20.get(19).toAbsolutePath().toString(), b.mappedClots.get(19L), "slot 19 mapped via mmapClot");
+            check(!b.configs.containsKey("clot_path") && !b.configs.containsKey("clot_path.19"),
+                "mountClots skips redundant clot_path[.N] setConfig double-mount");
 
             List<Path> first256 = all258.subList(0, 256);
             checkEq(256, rt.mountClots(first256), "mountClots mounts all 256 .clot files");
             checkEq(256, rt.mountedClotCount(), "mountedClotCount == 256");
-            checkEq(first256.get(255).toAbsolutePath().toString(), b.configs.get("clot_path.255"), "slot 255 uses clot_path.255");
+            checkEq(first256.get(255).toAbsolutePath().toString(), b.mappedClots.get(255L), "slot 255 mapped via mmapClot");
+            check(!b.configs.containsKey("clot_path.255"), "slot 255 skips clot_path.255 setConfig");
             for (HostDiagRing.Entry e : rt.diagnostics().snapshot()) {
                 check(!"CLOT_SLOT_LIMIT".equals(e.code()), "no CLOT_SLOT_LIMIT at <= 256 slots");
             }
@@ -7465,6 +7483,1024 @@ public final class HostCoreRuntimeTest {
         try { ChunkIngestBridge.packFlags(false, false, false, 0, 0, false, ChunkIngestBridge.FLAG_PLAYER_EDIT); }
         catch (IllegalArgumentException e) { rejected = true; }
         check(rejected, "i361: packFlags rejects non-meta extraFlags");
+    }
+
+    private static void checkEq(Object expected, Object actual, String msg) {
+        if (!java.util.Objects.equals(expected, actual)) {
+            throw new AssertionError("FAIL: " + msg + " expected=" + expected + " actual=" + actual);
+        }
+        passed++;
+    }
+
+    private static void checkThrowsIae(Runnable r, String msg) {
+        try {
+            r.run();
+        } catch (IllegalArgumentException expected) {
+            passed++;
+            return;
+        }
+        throw new AssertionError("FAIL (expected IllegalArgumentException): " + msg);
+    }
+
+    private static byte[] buildBmodClotWithFourcc(
+        int bmodFourcc, int mcCode, int bmodAbi, long sdkSchemaHash, String marrowVer
+    ) throws IOException {
+        byte[] ver = marrowVer.getBytes(StandardCharsets.UTF_8);
+        ByteBuffer mmet = ByteBuffer.allocate(VersionPolicy.MMET_HEADER_BYTES + ver.length)
+            .order(ByteOrder.LITTLE_ENDIAN);
+        mmet.putInt(0, VersionPolicy.FOURCC_MMET);
+        mmet.putInt(4, VersionPolicy.MMET_FORMAT_VERSION);
+        mmet.putInt(8, mcCode);
+        mmet.putInt(12, bmodAbi);
+        mmet.putInt(16, 3);
+        mmet.putInt(20, VersionPolicy.NET_ABI_VERSION);
+        mmet.putLong(24, sdkSchemaHash);
+        mmet.putLong(32, 0L);
+        mmet.putInt(40, VersionPolicy.dataVersionForMc(mcCode));
+        mmet.putInt(44, ver.length);
+        mmet.position(VersionPolicy.MMET_HEADER_BYTES);
+        mmet.put(ver);
+        byte[] mmetBytes = mmet.array();
+        byte[] bmodBytes = "fake-bmod".getBytes(StandardCharsets.US_ASCII);
+
+        int mmetOff = 48;
+        int bmodOff = mmetOff + mmetBytes.length;
+        byte[] binSec = new byte[bmodOff + bmodBytes.length];
+        Xxh64.putLe32(binSec, 0, 2);
+        Xxh64.putLe32(binSec, 16, VersionPolicy.FOURCC_MMET);
+        Xxh64.putLe32(binSec, 20, mmetOff);
+        Xxh64.putLe32(binSec, 24, mmetBytes.length);
+        Xxh64.putLe32(binSec, 32, bmodFourcc);
+        Xxh64.putLe32(binSec, 36, bmodOff);
+        Xxh64.putLe32(binSec, 40, bmodBytes.length);
+        System.arraycopy(mmetBytes, 0, binSec, mmetOff, mmetBytes.length);
+        System.arraycopy(bmodBytes, 0, binSec, bmodOff, bmodBytes.length);
+        return wrapBinAndOptionalMcntClot(binSec, null);
+    }
+
+    private static byte[] wrapBinAndOptionalMcntClot(byte[] binSec, byte[] mcnt) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        out.write(new byte[HostCoreRuntime.CLOT_HEADER_AND_DIR_BYTES]);
+        pad64(out);
+        int binOffGran = 0;
+        if (binSec != null) {
+            binOffGran = out.size() >>> 6;
+            out.write(binSec);
+            pad64(out);
+        }
+        int mcntOffGran = 0;
+        if (mcnt != null) {
+            mcntOffGran = out.size() >>> 6;
+            out.write(mcnt);
+            pad64(out);
+        }
+        byte[] img = out.toByteArray();
+        System.arraycopy("CLOTIMG1".getBytes(StandardCharsets.US_ASCII), 0, img, 0, 8);
+        Xxh64.putLe32(img, 8, 1);
+        Xxh64.putLe32(img, 12, 1);
+        HostCoreRuntime.putLe64(img, 16, img.length);
+        Xxh64.putLe32(img, 24, 0);
+        int sectCount = mcnt != null ? (HostCoreRuntime.SECT_CONTENT_DEFS + 1) : HostCoreRuntime.CLOT_MIN_SECTIONS;
+        Xxh64.putLe32(img, 28, sectCount);
+        if (binSec != null) {
+            int base = HostCoreRuntime.CLOT_HEADER_BYTES + HostCoreRuntime.SECT_BIN_TABLES * 16;
+            Xxh64.putLe32(img, base, binOffGran);
+            Xxh64.putLe32(img, base + 4, 1);
+            HostCoreRuntime.putLe64(img, base + 8, binSec.length);
+        }
+        if (mcnt != null) {
+            int base = HostCoreRuntime.CLOT_HEADER_BYTES + HostCoreRuntime.SECT_CONTENT_DEFS * 16;
+            Xxh64.putLe32(img, base, mcntOffGran);
+            Xxh64.putLe32(img, base + 4, 1);
+            HostCoreRuntime.putLe64(img, base + 8, mcnt.length);
+        }
+        Blake3.Hasher h = new Blake3.Hasher();
+        h.update(img, 0, 32);
+        h.update(img, HostCoreRuntime.CLOT_HEADER_BYTES, img.length - HostCoreRuntime.CLOT_HEADER_BYTES);
+        System.arraycopy(h.digest(), 0, img, 32, 32);
+        return img;
+    }
+
+    private static byte[] buildMmetBinSection(int mcCode, long reqHash) {
+        byte[] ver = VersionPolicy.MARROW_VERSION.getBytes(StandardCharsets.UTF_8);
+        ByteBuffer mmet = ByteBuffer.allocate(VersionPolicy.MMET_HEADER_BYTES + ver.length)
+            .order(ByteOrder.LITTLE_ENDIAN);
+        mmet.putInt(0, VersionPolicy.FOURCC_MMET);
+        mmet.putInt(4, VersionPolicy.MMET_FORMAT_VERSION);
+        mmet.putInt(8, mcCode);
+        mmet.putInt(12, VersionPolicy.BMOD_ABI_VERSION);
+        mmet.putInt(16, 3);
+        mmet.putInt(20, VersionPolicy.NET_ABI_VERSION);
+        mmet.putLong(24, VersionPolicy.SDK_SCHEMA_HASH);
+        mmet.putLong(32, reqHash);
+        mmet.putInt(40, VersionPolicy.dataVersionForMc(mcCode));
+        mmet.putInt(44, ver.length);
+        mmet.position(VersionPolicy.MMET_HEADER_BYTES);
+        mmet.put(ver);
+        byte[] mb = mmet.array();
+        byte[] bin = new byte[32 + mb.length];
+        Xxh64.putLe32(bin, 0, 1);
+        Xxh64.putLe32(bin, 16, VersionPolicy.FOURCC_MMET);
+        Xxh64.putLe32(bin, 20, 32);
+        Xxh64.putLe32(bin, 24, mb.length);
+        System.arraycopy(mb, 0, bin, 32, mb.length);
+        return bin;
+    }
+
+    private static byte[] rawOfferFrame(byte[] jsonBytes, int declaredLen) {
+        byte[] out = new byte[PackSyncCodec.MPS1_OFFER_FIXED_BYTES + jsonBytes.length];
+        ByteBuffer bb = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN);
+        bb.putInt(0, PackSyncCodec.MPS1_MAGIC);
+        bb.putShort(4, (short) PackSyncCodec.MPS1_PROTO_VER);
+        bb.put(6, (byte) PackSyncCodec.MPS1_MSG_OFFER);
+        bb.put(7, (byte) 0);
+        bb.putInt(8, 7);
+        bb.putInt(12, HostAbi.MC_26_4_1);
+        bb.putInt(16, VersionPolicy.BMOD_ABI_VERSION);
+        bb.putInt(52, declaredLen);
+        System.arraycopy(jsonBytes, 0, out, PackSyncCodec.MPS1_OFFER_FIXED_BYTES, jsonBytes.length);
+        return out;
+    }
+
+    private static void mountSingleVfsEntry(VirtualPackV2 vp, int slot, String path, String content) {
+        byte[] p = path.getBytes(StandardCharsets.UTF_8);
+        byte[] d = content.getBytes(StandardCharsets.UTF_8);
+        ByteArrayOutputStream arenaOut = new ByteArrayOutputStream();
+        arenaOut.write(p, 0, p.length);
+        arenaOut.write(d, 0, d.length);
+        pad64(arenaOut);
+        byte[] vfs = new byte[VirtualPackV2.ASSET_ENTRY_STRIDE];
+        HostCoreRuntime.putLe64(vfs, 0, Xxh64.hash(p, 0, p.length, 0L));
+        Xxh64.putLe32(vfs, 8, 0);
+        Xxh64.putLe32(vfs, 12, p.length);
+        HostCoreRuntime.putLe64(vfs, 16, p.length);
+        Xxh64.putLe32(vfs, 24, d.length);
+        Xxh64.putLe32(vfs, 28, 0);
+        vp.mountSlot(slot, vfs, arenaOut.toByteArray());
+    }
+
+    private static void testPackSyncCodecRoundTripBoundsAndFuzz() {
+        // 1. DEFAULT_CHANNELS membership, uniqueness, and validity.
+        check(McntDefs.DEFAULT_CHANNELS.contains("marrow:pack_sync"), "DEFAULT_CHANNELS has marrow:pack_sync");
+        check(McntDefs.DEFAULT_CHANNELS.contains("marrow:cfg_sync"), "DEFAULT_CHANNELS has marrow:cfg_sync");
+        check(McntDefs.DEFAULT_CHANNELS.contains("marrow:xray"), "DEFAULT_CHANNELS has marrow:xray");
+        checkEq(McntDefs.DEFAULT_CHANNELS.size(), Set.copyOf(McntDefs.DEFAULT_CHANNELS).size(),
+            "DEFAULT_CHANNELS has no duplicates");
+        for (String ch : McntDefs.DEFAULT_CHANNELS) {
+            check(McntDefs.isValidChannelId(ch), "valid channel id: " + ch);
+        }
+        checkEq(0x3153_504D, PackSyncCodec.MPS1_MAGIC, "MPS1 magic");
+        checkEq(0x3153_434D, PackSyncCodec.MCS1_CFG_MAGIC, "MCS1 magic");
+        checkEq(0x3152_584D, PackSyncCodec.MXR1_MAGIC, "MXR1 magic");
+        checkEq(32_792, PackSyncCodec.MXR1_MAX_SNAPSHOT_BYTES, "MXR1 max snapshot bytes == 32,792");
+
+        // 2. MPS1 round-trips and exact byte offsets.
+        String hex64A = "a".repeat(64);
+        String hex64B = "0123456789abcdef".repeat(4);
+        String hex16 = "deadbeef01020304";
+        Map<String, String> targets = new LinkedHashMap<>();
+        targets.put("windows-x86_64", hex64A);
+        targets.put("linux-x86_64", hex64B);
+        PackSyncCodec.OfferManifest manifest = new PackSyncCodec.OfferManifest(
+            1,
+            "Example SMP",
+            "optional-pack-id",
+            "0.1.0-beta.1+build.01",
+            List.of(
+                PackSyncCodec.ManifestEntry.registry("enderio", "0.0.5", targets),
+                PackSyncCodec.ManifestEntry.dataOnly("smp-decor", "1.0.0", hex64B, 1_048_576),
+                PackSyncCodec.ManifestEntry.unlistedBinary("private-mod", "0.1.0", hex16)
+            )
+        );
+        String manifestJson = PackSyncCodec.encodeManifestJson(manifest);
+        byte[] offerRaw = PackSyncCodec.encodeOffer(
+            0xAABBCCDD, HostAbi.MC_26_4_1, 4,
+            0x1111_2222_3333_4444L, 0x5555_6666_7777_8888L,
+            0x9999_AAAA_BBBB_CCCCL, VersionPolicy.SDK_SCHEMA_HASH, manifestJson
+        );
+        checkEq(56 + manifestJson.getBytes(StandardCharsets.UTF_8).length, offerRaw.length, "OFFER exact length");
+        check(offerRaw[0] == 'M' && offerRaw[1] == 'P' && offerRaw[2] == 'S' && offerRaw[3] == '1', "OFFER LE magic");
+        PackSyncCodec.Offer offer = (PackSyncCodec.Offer) PackSyncCodec.decodeMps1(offerRaw, false);
+        checkEq(0xAABBCCDD, offer.nonce(), "OFFER nonce");
+        checkEq(HostAbi.MC_26_4_1, offer.mcCode(), "OFFER mcCode");
+        checkEq(4, offer.bmodAbi(), "OFFER bmodAbi");
+        checkEq(0x1111_2222_3333_4444L, offer.requiredPackHash(), "OFFER requiredPackHash");
+        checkEq(0x5555_6666_7777_8888L, offer.canonicalContentHash(), "OFFER canonicalContentHash");
+        checkEq(0x9999_AAAA_BBBB_CCCCL, offer.registryIdDigest(), "OFFER registryIdDigest");
+        checkEq(VersionPolicy.SDK_SCHEMA_HASH, offer.sdkSchemaHash(), "OFFER sdkSchemaHash");
+        checkEq(manifest, offer.manifest(), "OFFER manifest round-trip");
+        checkThrowsIae(() -> PackSyncCodec.decodeMps1(offerRaw, true), "OFFER rejected as C2S");
+
+        byte[] helloRaw = PackSyncCodec.encodeHello(42, HostAbi.MC_26_4_1, 4,
+            PackSyncCodec.HELLO_FLAG_SUPPORTS_DATA_ONLY | PackSyncCodec.HELLO_FLAG_ALLOW_SOURCE_MODS,
+            "windows-x86_64");
+        checkEq(25 + 14, helloRaw.length, "HELLO exact length");
+        PackSyncCodec.Hello hello = (PackSyncCodec.Hello) PackSyncCodec.decodeMps1(helloRaw, true);
+        check(hello.nonce() == 42 && hello.supportsDataOnly() && hello.allowSourceMods()
+            && "windows-x86_64".equals(hello.target()), "HELLO round-trip");
+        checkThrowsIae(() -> PackSyncCodec.decodeMps1(helloRaw, false), "HELLO rejected as S2C");
+
+        byte[] progRaw = PackSyncCodec.encodeProgress(42, PackSyncCodec.PHASE_DOWNLOADING, 100);
+        checkEq(14, progRaw.length, "PROGRESS exact 14 B");
+        checkEq(new PackSyncCodec.Progress(42, 3, 100), PackSyncCodec.decodeMps1(progRaw, true), "PROGRESS round-trip");
+
+        byte[] readyRaw = PackSyncCodec.encodeReady(42, 1L, 2L, 3L);
+        checkEq(36, readyRaw.length, "READY exact 36 B");
+        checkEq(new PackSyncCodec.Ready(42, 1L, 2L, 3L), PackSyncCodec.decodeMps1(readyRaw, true), "READY round-trip");
+
+        byte[] declRaw = PackSyncCodec.encodeDecline(42, PackSyncCodec.DECLINE_ID_MISMATCH, "mismatch");
+        checkEq(24, declRaw.length, "DECLINE exact length");
+        checkEq(new PackSyncCodec.Decline(42, 5, "mismatch"), PackSyncCodec.decodeMps1(declRaw, true), "DECLINE round-trip");
+        byte[] declEmpty = PackSyncCodec.encodeDecline(42, PackSyncCodec.DECLINE_USER_CANCEL, "");
+        checkEq(16, declEmpty.length, "DECLINE empty exact 16 B");
+        checkEq("", ((PackSyncCodec.Decline) PackSyncCodec.decodeMps1(declEmpty, true)).message(), "DECLINE empty msg");
+
+        byte[] reqRaw = PackSyncCodec.encodeDataReq(42, 255, PackSyncCodec.MPS1_MAX_DATA_ENTRY_BYTES - 1);
+        checkEq(18, reqRaw.length, "DATA_REQ exact 18 B");
+        checkEq(new PackSyncCodec.DataReq(42, 255, PackSyncCodec.MPS1_MAX_DATA_ENTRY_BYTES - 1),
+            PackSyncCodec.decodeMps1(reqRaw, true), "DATA_REQ round-trip");
+
+        byte[] chunkPayload = new byte[] { 0x00, (byte) 0xFF, 0x11, 0x22, 0x33 };
+        byte[] chunkRaw = PackSyncCodec.encodeDataChunk(42, 1, 100, 105, chunkPayload);
+        checkEq(26 + 5, chunkRaw.length, "DATA_CHUNK exact length");
+        PackSyncCodec.DataChunk chunk = (PackSyncCodec.DataChunk) PackSyncCodec.decodeMps1(chunkRaw, false);
+        check(chunk.offset() == 100 && chunk.totalSize() == 105 && Arrays.equals(chunkPayload, chunk.bytes()),
+            "DATA_CHUNK round-trip");
+        byte[] mutated = chunk.bytes();
+        mutated[0] = 0x77;
+        check(chunk.bytes()[0] == 0x00, "DATA_CHUNK bytes() returns defensive copy");
+        checkThrowsIae(() -> PackSyncCodec.decodeMps1(chunkRaw, true), "DATA_CHUNK rejected as C2S");
+
+        // 3. OFFER manifest URL/registry key & schema rejection (including Unicode escapes).
+        String[] badManifests = {
+            "{\"schema\":1,\"url\":\"https://evil.example\",\"entries\":[]}",
+            "{\"schema\":1,\"urls\":[\"https://evil.example\"],\"entries\":[]}",
+            "{\"schema\":1,\"URL\":\"https://evil.example\",\"entries\":[]}",
+            "{\"schema\":1,\"registry\":\"https://evil.example\",\"entries\":[]}",
+            "{\"schema\":1,\"registry_url\":\"https://evil.example\",\"entries\":[]}",
+            "{\"schema\":1,\"base_url\":\"https://evil.example\",\"entries\":[]}",
+            "{\"schema\":1,\"download_url\":\"https://evil.example\",\"entries\":[]}",
+            "{\"schema\":1,\"uri\":\"https://evil.example\",\"entries\":[]}",
+            "{\"schema\":1,\"href\":\"https://evil.example\",\"entries\":[]}",
+            "{\"schema\":1,\"endpoint\":\"https://evil.example\",\"entries\":[]}",
+            "{\"schema\":1,\"mirror\":\"https://evil.example\",\"entries\":[]}",
+            "{\"schema\":1,\"\\u0075rl\":\"https://evil.example\",\"entries\":[]}",
+            "{\"schema\":1,\"\\u0072egistry\":\"https://evil.example\",\"entries\":[]}",
+            "{\"schema\":1,\"entries\":[{\"kind\":\"registry\",\"id\":\"enderio\",\"version\":\"0.0.5\",\"url\":\"https://evil.example\"}]}",
+            "{\"schema\":1,\"entries\":[{\"kind\":\"registry\",\"id\":\"enderio\",\"version\":\"0.0.5\",\"target_blake3\":{\"url\":\"" + hex64A + "\"}}]}",
+            "{\"schema\":1,\"schema\":1,\"entries\":[]}",
+            "{\"schema\":2,\"entries\":[]}",
+            "{\"schema\":1.0,\"entries\":[]}",
+            "{\"schema\":1,\"extra\":true,\"entries\":[]}",
+            "{\"schema\":1,\"entries\":[]} trailing",
+            "{\"schema\":1,\"server_name\":\"bad\\u0000name\",\"entries\":[]}",
+            "{\"schema\":1,\"server_name\":\"bad\\uD800\",\"entries\":[]}",
+            "{\"schema\":1,\"server_name\":\"bad\\nline\",\"entries\":[]}",
+            "{\"schema\":1,\"entries\":[{\"kind\":\"registry\",\"id\":\"A\",\"version\":\"1.0.0\"}]}",
+            "{\"schema\":1,\"entries\":[{\"kind\":\"registry\",\"id\":\"a\",\"version\":\"1.0.0\"}]}",
+            "{\"schema\":1,\"entries\":[{\"kind\":\"registry\",\"id\":\"1bad\",\"version\":\"1.0.0\"}]}",
+            "{\"schema\":1,\"entries\":[{\"kind\":\"registry\",\"id\":\"ok\",\"version\":\"v1.0.0\"}]}",
+            "{\"schema\":1,\"entries\":[{\"kind\":\"registry\",\"id\":\"ok\",\"version\":\"01.0.0\"}]}",
+            "{\"schema\":1,\"entries\":[{\"kind\":\"registry\",\"id\":\"ok\",\"version\":\"1.0\"}]}",
+            "{\"schema\":1,\"entries\":[{\"kind\":\"registry\",\"id\":\"ok\",\"version\":\"1.0.0-01\"}]}",
+            "{\"schema\":1,\"entries\":[{\"kind\":\"registry\",\"id\":\"ok\",\"version\":\"1.0.0+\"}]}",
+            "{\"schema\":1,\"entries\":[{\"kind\":\"registry\",\"id\":\"ok\",\"version\":\"1.0.0\"},{\"kind\":\"registry\",\"id\":\"ok\",\"version\":\"1.0.1\"}]}",
+            "{\"schema\":1,\"entries\":[{\"kind\":\"data_only\",\"id\":\"dp\",\"version\":\"1.0.0\",\"blake3\":\"" + hex64A + "\",\"size\":0}]}",
+            "{\"schema\":1,\"entries\":[{\"kind\":\"data_only\",\"id\":\"dp\",\"version\":\"1.0.0\",\"blake3\":\"" + hex64A + "\",\"size\":-5}]}",
+            "{\"schema\":1,\"entries\":[{\"kind\":\"data_only\",\"id\":\"dp\",\"version\":\"1.0.0\",\"blake3\":\"" + hex64A + "\",\"size\":33554433}]}",
+            "{\"schema\":1,\"entries\":[{\"kind\":\"data_only\",\"id\":\"d1\",\"version\":\"1.0.0\",\"blake3\":\"" + hex64A + "\",\"size\":33554432},"
+                + "{\"kind\":\"data_only\",\"id\":\"d2\",\"version\":\"1.0.0\",\"blake3\":\"" + hex64A + "\",\"size\":33554432},"
+                + "{\"kind\":\"data_only\",\"id\":\"d3\",\"version\":\"1.0.0\",\"blake3\":\"" + hex64A + "\",\"size\":1}]}",
+            "{\"schema\":1,\"entries\":[{\"kind\":\"data_only\",\"id\":\"dp\",\"version\":\"1.0.0\",\"blake3\":\"xyz\",\"size\":10}]}",
+            "{\"schema\":1,\"entries\":[{\"kind\":\"unlisted_binary\",\"id\":\"ub\",\"version\":\"1.0.0\",\"required_pack_hash\":\"0x" + hex16 + "\"}]}",
+            "{\"schema\":1,\"entries\":[{\"kind\":\"source\",\"id\":\"src\",\"version\":\"1.0.0\"}]}",
+            "[".repeat(32) + "]".repeat(32),
+            "{\"a\":".repeat(20) + "1" + "}".repeat(20),
+            "{\"schema\":1,\"entries\":[{\"kind\":\"data_only\",\"id\":\"dp\",\"version\":\"1.0.0\",\"blake3\":\"" + hex64A + "\",\"size\":99999999999999999999999}]}"
+        };
+        for (int i = 0; i < badManifests.length; i++) {
+            final String bm = badManifests[i];
+            byte[] jb = bm.getBytes(StandardCharsets.UTF_8);
+            checkThrowsIae(() -> PackSyncCodec.decodeMps1(rawOfferFrame(jb, jb.length)), "bad manifest #" + i);
+        }
+        // > 256 entries rejected.
+        StringBuilder many = new StringBuilder("{\"schema\":1,\"entries\":[");
+        for (int i = 0; i < 257; i++) {
+            if (i > 0) many.append(',');
+            many.append("{\"kind\":\"registry\",\"id\":\"mod-").append(i).append("\",\"version\":\"1.0.0\"}");
+        }
+        many.append("]}");
+        checkThrowsIae(() -> PackSyncCodec.parseManifestJson(many.toString()), "manifest > 256 entries rejected");
+        // OFFER json_len > 256 KiB and negative/overflowing u32 rejected.
+        byte[] okJb = "{\"schema\":1,\"entries\":[]}".getBytes(StandardCharsets.UTF_8);
+        checkThrowsIae(() -> PackSyncCodec.decodeMps1(rawOfferFrame(okJb, -1)), "OFFER json_len=0xFFFFFFFF");
+        checkThrowsIae(() -> PackSyncCodec.decodeMps1(rawOfferFrame(okJb, Integer.MIN_VALUE)), "OFFER json_len=0x80000000");
+        checkThrowsIae(() -> PackSyncCodec.decodeMps1(rawOfferFrame(okJb, Integer.MAX_VALUE)), "OFFER json_len=0x7FFFFFFF");
+        checkThrowsIae(() -> PackSyncCodec.decodeMps1(rawOfferFrame(okJb, 262_145)), "OFFER json_len=262145");
+        String paddedBig = "{\"schema\":1,\"entries\":[]}" + " ".repeat(PackSyncCodec.MPS1_MAX_MANIFEST_JSON_BYTES);
+        checkThrowsIae(() -> PackSyncCodec.encodeOffer(1, HostAbi.MC_26_4_1, 4, 0, 0, 0, 0, paddedBig),
+            "OFFER encode > 256 KiB rejected");
+
+        // 4. MPS1 truncation, trailing junk, bad magic/ver/flags, overflow, invalid UTF-8.
+        for (byte[] sample : List.of(offerRaw, helloRaw, progRaw, readyRaw, declRaw, reqRaw, chunkRaw)) {
+            for (int cut = 0; cut < sample.length; cut++) {
+                byte[] trunc = Arrays.copyOf(sample, cut);
+                checkThrowsIae(() -> PackSyncCodec.decodeMps1(trunc), "MPS1 trunc len=" + cut);
+            }
+            byte[] trail = Arrays.copyOf(sample, sample.length + 1);
+            checkThrowsIae(() -> PackSyncCodec.decodeMps1(trail), "MPS1 trailing byte");
+            byte[] badMagic = sample.clone();
+            badMagic[0] ^= 1;
+            checkThrowsIae(() -> PackSyncCodec.decodeMps1(badMagic), "MPS1 bad magic");
+            byte[] badVer = sample.clone();
+            badVer[4] = 2;
+            checkThrowsIae(() -> PackSyncCodec.decodeMps1(badVer), "MPS1 bad proto_ver");
+            byte[] badFlags = sample.clone();
+            badFlags[7] = 1;
+            checkThrowsIae(() -> PackSyncCodec.decodeMps1(badFlags), "MPS1 non-zero flags");
+        }
+        // DATA_CHUNK offset + chunk_len overflow & negative u32.
+        byte[] badChunk = chunkRaw.clone();
+        Xxh64.putLe32(badChunk, 14, 0xFFFF_FFFE);
+        checkThrowsIae(() -> PackSyncCodec.decodeMps1(badChunk), "DATA_CHUNK offset overflow");
+        byte[] badChunk2 = chunkRaw.clone();
+        Xxh64.putLe32(badChunk2, 18, PackSyncCodec.MPS1_MAX_DATA_ENTRY_BYTES + 1);
+        checkThrowsIae(() -> PackSyncCodec.decodeMps1(badChunk2), "DATA_CHUNK total_size > 32 MiB");
+        byte[] badChunk3 = chunkRaw.clone();
+        Xxh64.putLe32(badChunk3, 22, -1);
+        checkThrowsIae(() -> PackSyncCodec.decodeMps1(badChunk3), "DATA_CHUNK chunk_len = 0xFFFFFFFF");
+        byte[] badChunk4 = chunkRaw.clone();
+        Xxh64.putLe32(badChunk4, 14, 102); // 102 + 5 > 105
+        checkThrowsIae(() -> PackSyncCodec.decodeMps1(badChunk4), "DATA_CHUNK offset+len > total_size");
+        checkThrowsIae(() -> PackSyncCodec.encodeDataChunk(1, 0, 0, 1_000_000, new byte[PackSyncCodec.MPS1_MAX_DATA_CHUNK_BYTES + 1]),
+            "DATA_CHUNK > 512 KiB rejected");
+        checkThrowsIae(() -> PackSyncCodec.encodeProgress(1, 0, 50), "PROGRESS phase 0");
+        checkThrowsIae(() -> PackSyncCodec.encodeProgress(1, 8, 50), "PROGRESS phase 8");
+        checkThrowsIae(() -> PackSyncCodec.encodeProgress(1, 1, 101), "PROGRESS pct 101");
+        checkThrowsIae(() -> PackSyncCodec.encodeDecline(1, 9, "x"), "DECLINE reason 9");
+        checkThrowsIae(() -> PackSyncCodec.encodeDecline(1, 1, "x".repeat(513)), "DECLINE msg > 512 B");
+        checkThrowsIae(() -> PackSyncCodec.encodeHello(1, 260401, 4, 4, "linux-x86_64"), "HELLO bad flags");
+        checkThrowsIae(() -> PackSyncCodec.encodeHello(1, 260401, 4, 0, "bad\uD800"), "HELLO lone surrogate");
+
+        byte[][] invalidUtf8 = {
+            { (byte) 0xFF },
+            { (byte) 0x80 },
+            { (byte) 0xC0, (byte) 0xAF },
+            { (byte) 0xE2, (byte) 0x82 },
+            { (byte) 0xED, (byte) 0xA0, (byte) 0x80 }
+        };
+        for (int i = 0; i < invalidUtf8.length; i++) {
+            byte[] bad = invalidUtf8[i];
+            byte[] bh = new byte[25 + bad.length];
+            System.arraycopy(helloRaw, 0, bh, 0, 24);
+            bh[24] = (byte) bad.length;
+            System.arraycopy(bad, 0, bh, 25, bad.length);
+            checkThrowsIae(() -> PackSyncCodec.decodeMps1(bh), "HELLO invalid UTF-8 #" + i);
+
+            byte[] bd = new byte[16 + bad.length];
+            System.arraycopy(declEmpty, 0, bd, 0, 14);
+            bd[14] = (byte) bad.length;
+            bd[15] = 0;
+            System.arraycopy(bad, 0, bd, 16, bad.length);
+            checkThrowsIae(() -> PackSyncCodec.decodeMps1(bd), "DECLINE invalid UTF-8 #" + i);
+
+            byte[] bo = new byte[bad.length + 2];
+            bo[0] = '{';
+            System.arraycopy(bad, 0, bo, 1, bad.length);
+            bo[bo.length - 1] = '}';
+            checkThrowsIae(() -> PackSyncCodec.decodeMps1(rawOfferFrame(bo, bo.length)), "OFFER invalid UTF-8 #" + i);
+        }
+
+        // 5. MCS1 round-trip & bounds.
+        List<PackSyncCodec.Mcs1Entry> sets = List.of(
+            new PackSyncCodec.Mcs1Entry("enderio.rate", "64"),
+            new PackSyncCodec.Mcs1Entry("enderio.label", "caf\u00E9"),
+            new PackSyncCodec.Mcs1Entry("enderio.empty", "")
+        );
+        List<String> unsets = List.of("enderio.old_key");
+        byte[] mcsSnap = PackSyncCodec.encodeMcs1(
+            PackSyncCodec.MCS1_CFG_MSG_SNAPSHOT, PackSyncCodec.MCS1_CFG_FLAG_FIRE_RELOAD, 9, sets, unsets
+        );
+        PackSyncCodec.Mcs1Frame decSnap = PackSyncCodec.decodeMcs1(mcsSnap);
+        check(decSnap.msgType() == PackSyncCodec.MCS1_CFG_MSG_SNAPSHOT && decSnap.fireReload()
+            && decSnap.gen() == 9 && decSnap.sets().equals(sets) && decSnap.unsets().equals(unsets),
+            "MCS1 SNAPSHOT round-trip");
+        checkThrowsIae(() -> PackSyncCodec.decodeMcs1(Arrays.copyOf(mcsSnap, mcsSnap.length + 1)), "MCS1 trailing byte");
+        checkThrowsIae(() -> PackSyncCodec.decodeMcs1(Arrays.copyOf(mcsSnap, mcsSnap.length - 1)), "MCS1 truncated");
+        byte[] mcsBadFlag = mcsSnap.clone();
+        mcsBadFlag[7] = 2;
+        checkThrowsIae(() -> PackSyncCodec.decodeMcs1(mcsBadFlag), "MCS1 unknown flag");
+        checkThrowsIae(() -> PackSyncCodec.encodeMcs1(1, 0, 1, List.of(new PackSyncCodec.Mcs1Entry("a\nb", "1")), List.of()),
+            "MCS1 LF in key");
+        checkThrowsIae(() -> PackSyncCodec.encodeMcs1(1, 0, 1, List.of(new PackSyncCodec.Mcs1Entry("a\rb", "1")), List.of()),
+            "MCS1 CR in key");
+        checkThrowsIae(() -> PackSyncCodec.encodeMcs1(1, 0, 1, List.of(new PackSyncCodec.Mcs1Entry("a\0b", "1")), List.of()),
+            "MCS1 NUL in key");
+        checkThrowsIae(() -> PackSyncCodec.encodeMcs1(1, 0, 1, List.of(new PackSyncCodec.Mcs1Entry("a.b", "1\0002")), List.of()),
+            "MCS1 NUL in val");
+        checkThrowsIae(() -> PackSyncCodec.encodeMcs1(1, 0, 1, List.of(new PackSyncCodec.Mcs1Entry("k".repeat(257), "1")), List.of()),
+            "MCS1 key > 256 B");
+        checkThrowsIae(() -> PackSyncCodec.encodeMcs1(1, 0, 1, List.of(new PackSyncCodec.Mcs1Entry("a.b", "v".repeat(16_385))), List.of()),
+            "MCS1 val > 16 KiB");
+        // DELTA > 256 KiB rejected while SNAPSHOT of ~272 KiB succeeds.
+        List<PackSyncCodec.Mcs1Entry> bigSets = new ArrayList<>();
+        String v16k = "x".repeat(16_384);
+        for (int i = 0; i < 17; i++) {
+            bigSets.add(new PackSyncCodec.Mcs1Entry("mod.k" + i, v16k));
+        }
+        byte[] bigSnap = PackSyncCodec.encodeMcs1(PackSyncCodec.MCS1_CFG_MSG_SNAPSHOT, 0, 1, bigSets, List.of());
+        check(bigSnap.length > PackSyncCodec.MCS1_CFG_MAX_DELTA_BYTES, "big SNAPSHOT > 256 KiB");
+        checkEq(17, PackSyncCodec.decodeMcs1(bigSnap).sets().size(), "big SNAPSHOT decodes");
+        checkThrowsIae(() -> PackSyncCodec.encodeMcs1(PackSyncCodec.MCS1_CFG_MSG_DELTA, 0, 1, bigSets, List.of()),
+            "DELTA encode > 256 KiB rejected");
+        byte[] bigAsDelta = bigSnap.clone();
+        bigAsDelta[6] = (byte) PackSyncCodec.MCS1_CFG_MSG_DELTA;
+        checkThrowsIae(() -> PackSyncCodec.decodeMcs1(bigAsDelta), "DELTA decode > 256 KiB rejected");
+        // MCS1 invalid UTF-8 in key.
+        byte[] mcsBadUtf8 = new byte[16 + 4 + 1];
+        ByteBuffer mbb = ByteBuffer.wrap(mcsBadUtf8).order(ByteOrder.LITTLE_ENDIAN);
+        mbb.putInt(0, PackSyncCodec.MCS1_CFG_MAGIC);
+        mbb.putShort(4, (short) 1);
+        mbb.put(6, (byte) 2);
+        mbb.putShort(12, (short) 1);
+        mbb.putShort(16, (short) 1);
+        mbb.putShort(18, (short) 0);
+        mcsBadUtf8[20] = (byte) 0xFF;
+        checkThrowsIae(() -> PackSyncCodec.decodeMcs1(mcsBadUtf8), "MCS1 invalid UTF-8 key");
+        // MCS1 bogus count in tiny frame rejected before allocation.
+        byte[] mcsHugeCount = new byte[16];
+        ByteBuffer hbb = ByteBuffer.wrap(mcsHugeCount).order(ByteOrder.LITTLE_ENDIAN);
+        hbb.putInt(0, PackSyncCodec.MCS1_CFG_MAGIC);
+        hbb.putShort(4, (short) 1);
+        hbb.put(6, (byte) 1);
+        hbb.putShort(12, (short) 4096);
+        checkThrowsIae(() -> PackSyncCodec.decodeMcs1(mcsHugeCount), "MCS1 truncated declared count");
+        hbb.putShort(12, (short) 4097);
+        checkThrowsIae(() -> PackSyncCodec.decodeMcs1(mcsHugeCount), "MCS1 set_count > 4096");
+
+        // 6. MXR1 round-trip & bounds.
+        byte[] subRaw = PackSyncCodec.encodeXraySubscribe(true, 128, 0x0F);
+        checkEq(12, subRaw.length, "MXR1 SUBSCRIBE exact 12 B");
+        PackSyncCodec.XraySubscribe sub = (PackSyncCodec.XraySubscribe) PackSyncCodec.decodeMxr1(subRaw, true);
+        check(sub.enabled() && sub.radius() == 128 && sub.domainMask() == 0x0F, "MXR1 SUBSCRIBE round-trip");
+        checkEq(48, PackSyncCodec.clampServerRadius(sub.radius()), "MXR1 clampServerRadius high");
+        checkEq(8, PackSyncCodec.clampServerRadius(0), "MXR1 clampServerRadius low");
+        checkThrowsIae(() -> PackSyncCodec.decodeMxr1(subRaw, false), "MXR1 SUBSCRIBE rejected as S2C");
+        byte[] subBadEn = subRaw.clone();
+        subBadEn[7] = 2;
+        checkThrowsIae(() -> PackSyncCodec.decodeMxr1(subBadEn), "MXR1 SUBSCRIBE enabled=2");
+        checkThrowsIae(() -> PackSyncCodec.encodeXraySubscribe(true, 16, 0x10), "MXR1 SUBSCRIBE domain_mask=0x10");
+
+        byte[] denRaw = PackSyncCodec.encodeXrayDenied(PackSyncCodec.MXR1_DENIED_REQUIRES_OP);
+        checkEq(8, denRaw.length, "MXR1 DENIED exact 8 B");
+        checkEq(new PackSyncCodec.XrayDenied(1), PackSyncCodec.decodeMxr1(denRaw, false), "MXR1 DENIED round-trip");
+        checkThrowsIae(() -> PackSyncCodec.decodeMxr1(denRaw, true), "MXR1 DENIED rejected as C2S");
+        byte[] denBad = denRaw.clone();
+        denBad[7] = 2;
+        checkThrowsIae(() -> PackSyncCodec.decodeMxr1(denBad), "MXR1 DENIED reason=2");
+
+        List<PackSyncCodec.XrayPort> maxPorts = new ArrayList<>(512);
+        List<PackSyncCodec.XrayEdge> maxEdges = new ArrayList<>(512);
+        for (int i = 0; i < 512; i++) {
+            maxPorts.add(new PackSyncCodec.XrayPort(
+                -100 + i, 64, 200, (i == 0 ? 255 : i % 6), (i == 1 ? 255 : i % 4),
+                i % 5, (i & 7), i, i, 0xFFFF_FFFF, i * 10, 0x1234_5678 ^ i
+            ));
+            maxEdges.add(new PackSyncCodec.XrayEdge(
+                i, 64, 0, i + 1, 64, 0, i % 6, 255, i % 4, i % 5, 0x8000_0000 | i
+            ));
+        }
+        byte[] xrMax = PackSyncCodec.encodeXraySnapshot(0x0102_0304_0506_0708L, -1, maxPorts, maxEdges);
+        checkEq(32_792, xrMax.length, "MXR1 512+512 SNAPSHOT exact 32,792 B");
+        PackSyncCodec.XraySnapshot xrDec = (PackSyncCodec.XraySnapshot) PackSyncCodec.decodeMxr1(xrMax, false);
+        check(xrDec.serverTick() == 0x0102_0304_0506_0708L && xrDec.dim() == -1
+            && xrDec.ports().equals(maxPorts) && xrDec.edges().equals(maxEdges), "MXR1 max SNAPSHOT round-trip");
+        checkThrowsIae(() -> PackSyncCodec.decodeMxr1(Arrays.copyOf(xrMax, xrMax.length + 1)), "MXR1 SNAPSHOT > 32,792");
+        List<PackSyncCodec.XrayPort> tooManyPorts = new ArrayList<>(maxPorts);
+        tooManyPorts.add(maxPorts.get(0));
+        checkThrowsIae(() -> PackSyncCodec.encodeXraySnapshot(1L, 0, tooManyPorts, List.of()), "MXR1 513 ports rejected");
+        checkThrowsIae(() -> PackSyncCodec.encodeXraySnapshot(1L, 0,
+            List.of(new PackSyncCodec.XrayPort(0, 0, 0, 0, 0, 0, 0, 1001, 0, 0, 0, 0)), List.of()),
+            "MXR1 fill_permille 1001");
+        checkThrowsIae(() -> PackSyncCodec.encodeXraySnapshot(1L, 0,
+            List.of(new PackSyncCodec.XrayPort(0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0, 0)), List.of()),
+            "MXR1 face 6");
+        checkThrowsIae(() -> PackSyncCodec.encodeXraySnapshot(1L, 0,
+            List.of(new PackSyncCodec.XrayPort(0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0)), List.of()),
+            "MXR1 domain 4");
+        checkThrowsIae(() -> PackSyncCodec.encodeXraySnapshot(1L, 0,
+            List.of(new PackSyncCodec.XrayPort(0, 0, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0)), List.of()),
+            "MXR1 state 5");
+        checkThrowsIae(() -> PackSyncCodec.encodeXraySnapshot(1L, 0,
+            List.of(new PackSyncCodec.XrayPort(0, 0, 0, 0, 0, 0, 8, 0, 0, 0, 0, 0)), List.of()),
+            "MXR1 port flags 8");
+
+        // 7. Deterministic fuzz: random + header-guided + mutated valid frames must only succeed or throw IAE.
+        java.util.SplittableRandom rng = new java.util.SplittableRandom(0x6D6172726F77L);
+        byte[][] seeds = { offerRaw, helloRaw, progRaw, readyRaw, declRaw, reqRaw, chunkRaw, mcsSnap, subRaw, denRaw,
+            PackSyncCodec.encodeXraySnapshot(1L, 0, maxPorts.subList(0, 2), maxEdges.subList(0, 2)) };
+        int[] magics = { PackSyncCodec.MPS1_MAGIC, PackSyncCodec.MCS1_CFG_MAGIC, PackSyncCodec.MXR1_MAGIC };
+        for (int i = 0; i < 2_000; i++) {
+            byte[] buf;
+            if ((i & 1) == 0) {
+                byte[] base = seeds[rng.nextInt(seeds.length)];
+                int newLen = Math.max(0, base.length + rng.nextInt(-8, 9));
+                buf = Arrays.copyOf(base, newLen);
+                if (buf.length > 0) {
+                    int flips = 1 + rng.nextInt(4);
+                    for (int f = 0; f < flips; f++) {
+                        buf[rng.nextInt(buf.length)] = (byte) rng.nextInt(256);
+                    }
+                }
+            } else {
+                buf = new byte[rng.nextInt(128)];
+                rng.nextBytes(buf);
+                if (buf.length >= 8 && rng.nextBoolean()) {
+                    Xxh64.putLe32(buf, 0, magics[rng.nextInt(magics.length)]);
+                    buf[4] = 1;
+                    buf[5] = 0;
+                    buf[6] = (byte) (1 + rng.nextInt(8));
+                    buf[7] = 0;
+                }
+            }
+            try { PackSyncCodec.decodeMps1(buf); } catch (IllegalArgumentException ignored) {}
+            try { PackSyncCodec.decodeMcs1(buf); } catch (IllegalArgumentException ignored) {}
+            try { PackSyncCodec.decodeMxr1(buf); } catch (IllegalArgumentException ignored) {}
+            try {
+                PackSyncCodec.parseManifestJson(new String(buf, StandardCharsets.ISO_8859_1));
+            } catch (IllegalArgumentException ignored) {}
+        }
+        check(true, "PackSyncCodec 2,000-iteration fuzz threw only IllegalArgumentException");
+    }
+
+    private static final class FfmBytesRecorder {
+        final AtomicInteger calls = new AtomicInteger();
+        volatile long lastFlags;
+        volatile long lastP2;
+        volatile long lastLen2;
+        volatile byte[] lastKey;
+        volatile byte[] lastVal;
+        volatile Runnable onCall;
+
+        static int abi() { return HostAbi.ABI_VERSION; }
+        static void shutdown() {}
+        static int dispatch(long f, long h) { return 0; }
+        static int poll(long f) { return 0; }
+        static long mmap(long s, long p, long l) { return 0L; }
+        static long query(long k, long a, long p, long c) { return 0L; }
+        static int lastTrap() { return 0; }
+
+        int setCfg(long flags, long p1, long len1, long p2, long len2) {
+            calls.incrementAndGet();
+            lastFlags = flags;
+            lastP2 = p2;
+            lastLen2 = len2;
+            lastKey = FfmNativeBackend.copyNativeForTest(p1, (int) len1);
+            lastVal = FfmNativeBackend.copyNativeForTest(p2, (int) len2);
+            Runnable r = onCall;
+            if (r != null) {
+                onCall = null;
+                r.run();
+            }
+            return 0;
+        }
+    }
+
+    private static void testHostSpineCompatFfmMountCliAndControls(Path tmp) throws Exception {
+        // 1. VersionPolicy FourCCs + exact parity with packages/sdk/opcodes_gen.blood + strict checkClotCompat.
+        checkEq(0x444F_4D42, VersionPolicy.FOURCC_BMOD, "FOURCC_BMOD");
+        checkEq(0x4E49_5742, VersionPolicy.FOURCC_BWIN, "FOURCC_BWIN");
+        checkEq(0x4341_4D42, VersionPolicy.FOURCC_BMAC, "FOURCC_BMAC");
+        checkEq(0x584E_4C42, VersionPolicy.FOURCC_BLNX, "FOURCC_BLNX");
+        check(VersionPolicy.isBmodFourcc(VersionPolicy.FOURCC_BMOD), "isBmodFourcc BMOD");
+        check(VersionPolicy.isBmodFourcc(VersionPolicy.FOURCC_BWIN), "isBmodFourcc BWIN");
+        check(VersionPolicy.isBmodFourcc(VersionPolicy.FOURCC_BMAC), "isBmodFourcc BMAC");
+        check(VersionPolicy.isBmodFourcc(VersionPolicy.FOURCC_BLNX), "isBmodFourcc BLNX");
+        check(!VersionPolicy.isBmodFourcc(VersionPolicy.FOURCC_MMET), "isBmodFourcc rejects MMET");
+
+        Path opcodesPath = Path.of("packages", "sdk", "opcodes_gen.blood");
+        if (Files.isRegularFile(opcodesPath)) {
+            String src = Files.readString(opcodesPath, StandardCharsets.UTF_8);
+            java.util.regex.Matcher headM = java.util.regex.Pattern
+                .compile("pub const SDK_SCHEMA_HASH:\\s*u64\\s*=\\s*0x([0-9A-Fa-f_]+)u64")
+                .matcher(src);
+            check(headM.find(), "opcodes_gen.blood defines SDK_SCHEMA_HASH");
+            long bloodHead = Long.parseUnsignedLong(headM.group(1).replace("_", ""), 16);
+            checkEq(bloodHead, VersionPolicy.SDK_SCHEMA_HASH, "VersionPolicy.SDK_SCHEMA_HASH matches opcodes_gen.blood");
+
+            int fnIdx = src.indexOf("pub fn is_compatible_sdk_schema_hash");
+            int fnEnd = src.indexOf("_ => false", fnIdx);
+            check(fnIdx > 0 && fnEnd > fnIdx, "found is_compatible_sdk_schema_hash body");
+            java.util.regex.Matcher armM = java.util.regex.Pattern
+                .compile("0x([0-9A-Fa-f_]+)u64\\s*=>\\s*true")
+                .matcher(src.substring(fnIdx, fnEnd));
+            List<Long> bloodHashes = new ArrayList<>();
+            while (armM.find()) {
+                bloodHashes.add(Long.parseUnsignedLong(armM.group(1).replace("_", ""), 16));
+            }
+            long[] javaHashes = VersionPolicy.compatibleSdkSchemaHashes();
+            checkEq(bloodHashes.size(), javaHashes.length, "compatible SDK hash count matches opcodes_gen.blood");
+            for (int i = 0; i < javaHashes.length; i++) {
+                checkEq(bloodHashes.get(i).longValue(), javaHashes[i], "compatible SDK hash[" + i + "] matches");
+            }
+        }
+
+        checkEq("CLOT_MMET_MISSING", VersionPolicy.checkClotCompat("a.clot", null, HostAbi.MC_26_4_1, true).code(),
+            "checkClotCompat fails closed on null meta (bmod)");
+        checkEq("CLOT_MMET_MISSING", VersionPolicy.checkClotCompat("a.clot", null, HostAbi.MC_26_4_1, false).code(),
+            "checkClotCompat fails closed on null meta (data-only)");
+        checkEq("CLOT_MC_MISMATCH", VersionPolicy.checkClotCompat("a.clot",
+            new VersionPolicy.ClotMeta(0, 4, 3, 1, VersionPolicy.SDK_SCHEMA_HASH, 0L, 0, "0.3.6"),
+            HostAbi.MC_26_4_1, false).code(), "checkClotCompat rejects mcCode=0");
+        checkEq("CLOT_ABI_MISMATCH", VersionPolicy.checkClotCompat("a.clot",
+            new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 0, 3, 1, VersionPolicy.SDK_SCHEMA_HASH, 0L, 5141, "0.3.6"),
+            HostAbi.MC_26_4_1, true).code(), "checkClotCompat rejects bmodAbi=0 for bmod");
+        checkEq("CLOT_SDK_MISMATCH", VersionPolicy.checkClotCompat("a.clot",
+            new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0L, 0L, 5141, "0.3.6"),
+            HostAbi.MC_26_4_1, true).code(), "checkClotCompat rejects sdkSchemaHash=0 for bmod");
+        checkEq("CLOT_SDK_MISMATCH", VersionPolicy.checkClotCompat("a.clot",
+            new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0x8609CD4896C848AFL, 0L, 5141, "0.3.1"),
+            HostAbi.MC_26_4_1, true).code(), "checkClotCompat rejects pre-ABI-v4 hash");
+        check(VersionPolicy.checkClotCompat("a.clot",
+            new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0xE9C0C37F0C3634E2L, 0L, 5141, "0.3.6"),
+            HostAbi.MC_26_4_1, true).ok(), "checkClotCompat accepts v0.3.6 additive prefix");
+        check(VersionPolicy.checkClotCompat("a.clot",
+            new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0xADA51886094E9D5DL, 0L, 5141, "0.3.4"),
+            HostAbi.MC_26_4_1, true).ok(), "checkClotCompat accepts oldest ABI v4 prefix");
+        check(VersionPolicy.checkClotCompat("data.clot",
+            new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 0, 0, 1, 0L, 0L, 5141, "0.3.6"),
+            HostAbi.MC_26_4_1, false).ok(), "data-only clot ignores bmodAbi/sdkSchemaHash");
+
+        // 2. FfmNativeBackend.setConfigBytes binary safety (NULs, invalid UTF-8, scratch, spill, reentrant).
+        java.lang.invoke.MethodHandles.Lookup lk = java.lang.invoke.MethodHandles.lookup();
+        FfmBytesRecorder rec = new FfmBytesRecorder();
+        java.lang.invoke.MethodHandle mhSetCfg = lk.findVirtual(
+            FfmBytesRecorder.class, "setCfg",
+            java.lang.invoke.MethodType.methodType(int.class, long.class, long.class, long.class, long.class, long.class)
+        ).bindTo(rec);
+        FfmNativeBackend ffm = FfmNativeBackend.forTest(
+            lk.findStatic(FfmBytesRecorder.class, "abi", java.lang.invoke.MethodType.methodType(int.class)),
+            lk.findStatic(FfmBytesRecorder.class, "shutdown", java.lang.invoke.MethodType.methodType(void.class)),
+            lk.findStatic(FfmBytesRecorder.class, "dispatch", java.lang.invoke.MethodType.methodType(int.class, long.class, long.class)),
+            lk.findStatic(FfmBytesRecorder.class, "poll", java.lang.invoke.MethodType.methodType(int.class, long.class)),
+            lk.findStatic(FfmBytesRecorder.class, "mmap", java.lang.invoke.MethodType.methodType(long.class, long.class, long.class, long.class)),
+            mhSetCfg,
+            lk.findStatic(FfmBytesRecorder.class, "query", java.lang.invoke.MethodType.methodType(long.class, long.class, long.class, long.class, long.class)),
+            mhSetCfg,
+            lk.findStatic(FfmBytesRecorder.class, "lastTrap", java.lang.invoke.MethodType.methodType(int.class))
+        );
+        checkEq(-1, ffm.setConfigBytes(null, new byte[] { 1 }), "FFM setConfigBytes null key");
+        checkEq(-1, ffm.setConfigBytes("", new byte[] { 1 }), "FFM setConfigBytes empty key");
+        checkEq(0, rec.calls.get(), "FFM setConfigBytes invalid keys skipped downcall");
+
+        byte[] rawBin = { 0x00, (byte) 0xFF, (byte) 0xFE, 0x00, (byte) 0x80, (byte) 0xC0, (byte) 0xAF, (byte) 0xED, (byte) 0xA0, (byte) 0x80, 0x00 };
+        checkEq(0, ffm.setConfigBytes("marrow.ctl.cfg.server_apply", rawBin), "FFM setConfigBytes 2-arg");
+        checkEq(0L, rec.lastFlags, "FFM setConfigBytes 2-arg flags=0");
+        check(Arrays.equals("marrow.ctl.cfg.server_apply".getBytes(StandardCharsets.UTF_8), rec.lastKey), "FFM key exact");
+        check(Arrays.equals(rawBin, rec.lastVal), "FFM binary payload exact (no UTF-8 mangling or NUL truncation)");
+
+        checkEq(0, ffm.setConfigBytes(0x7L, "marrow.ctl.cfg.server_clear", null), "FFM setConfigBytes null val");
+        check(rec.lastFlags == 0x7L && rec.lastP2 == 0L && rec.lastLen2 == 0L, "FFM null val passes (0, 0)");
+        checkEq(0, ffm.setConfigBytes(0L, "marrow.ctl.cfg.server_clear", new byte[0]), "FFM setConfigBytes empty val");
+        check(rec.lastP2 == 0L && rec.lastLen2 == 0L, "FFM empty val passes (0, 0)");
+
+        // Exact 8 KiB scratch boundary + 16 KiB spill + non-ASCII key + reentrant call.
+        byte[] exact8k = new byte[8191];
+        for (int i = 0; i < exact8k.length; i++) exact8k[i] = (byte) (i & 0xFF);
+        checkEq(0, ffm.setConfigBytes(0L, "k", exact8k), "FFM setConfigBytes exact 8 KiB");
+        check(Arrays.equals(exact8k, rec.lastVal), "FFM exact 8 KiB bytes preserved");
+
+        byte[] spill16k = new byte[16_384];
+        for (int i = 0; i < spill16k.length; i++) spill16k[i] = (byte) ((i * 31) & 0xFF);
+        checkEq(0, ffm.setConfigBytes(0L, "k", spill16k), "FFM setConfigBytes 16 KiB spill");
+        check(Arrays.equals(spill16k, rec.lastVal), "FFM 16 KiB spill bytes preserved");
+
+        checkEq(0, ffm.setConfigBytes(0L, "k.\u00E9", rawBin), "FFM setConfigBytes non-ASCII key");
+        check(Arrays.equals("k.\u00E9".getBytes(StandardCharsets.UTF_8), rec.lastKey) && Arrays.equals(rawBin, rec.lastVal),
+            "FFM non-ASCII key + binary val preserved");
+
+        byte[] innerBin = { 0x00, (byte) 0xAB, 0x00 };
+        AtomicReference<byte[]> innerSeen = new AtomicReference<>();
+        rec.onCall = () -> {
+            ffm.setConfigBytes(0L, "inner", innerBin);
+            innerSeen.set(rec.lastVal);
+        };
+        checkEq(0, ffm.setConfigBytes(0L, "outer", rawBin), "FFM reentrant setConfigBytes");
+        check(Arrays.equals(innerBin, innerSeen.get()), "FFM reentrant inner bytes preserved");
+        ffm.shutdown();
+        checkEq(-1, ffm.setConfigBytes("k", rawBin), "FFM setConfigBytes after shutdown returns -1");
+
+        // 3. QUERY_* 22..31 constants.
+        checkEq(22L, HostCoreRuntime.QUERY_CDYLIB_BUDGET, "QUERY_CDYLIB_BUDGET");
+        checkEq(23L, HostCoreRuntime.QUERY_PACK_SWAP_STATUS_JSON, "QUERY_PACK_SWAP_STATUS_JSON");
+        checkEq(24L, HostCoreRuntime.QUERY_CLOT_SLOT_MCNT, "QUERY_CLOT_SLOT_MCNT");
+        checkEq(25L, HostCoreRuntime.QUERY_XRAY_JSON, "QUERY_XRAY_JSON");
+        checkEq(26L, HostCoreRuntime.QUERY_XRAY_SNAP, "QUERY_XRAY_SNAP");
+        checkEq(27L, HostCoreRuntime.QUERY_TIMELINE_JSON, "QUERY_TIMELINE_JSON");
+        checkEq(28L, HostCoreRuntime.QUERY_TIMELINE_ACTION, "QUERY_TIMELINE_ACTION");
+        checkEq(29L, HostCoreRuntime.QUERY_AGENT_PACK_LOAD, "QUERY_AGENT_PACK_LOAD");
+        checkEq(30L, HostCoreRuntime.QUERY_CLIENT_NOTICE, "QUERY_CLIENT_NOTICE");
+        checkEq(31L, HostCoreRuntime.QUERY_PORT_BUS_JSON, "QUERY_PORT_BUS_JSON");
+
+        // 4. mountClots 4 bugfixes + localBaselineClots + packEpoch + reserved channels + VirtualPackV2 digest.
+        Path dir = Files.createDirectories(tmp.resolve("host-spine"));
+        int[] fourccs = { VersionPolicy.FOURCC_BMOD, VersionPolicy.FOURCC_BWIN, VersionPolicy.FOURCC_BMAC, VersionPolicy.FOURCC_BLNX };
+        MockBackend b = new MockBackend();
+        HostCoreRuntime rt = new HostCoreRuntime(b, dir.resolve("game"), HostAbi.MC_26_4_1, true, false, false);
+        try {
+            check(!rt.hasLocalBaselineClots(), "baseline unset before first mountClots");
+            checkEq(0L, rt.packEpoch(), "initial packEpoch is 0");
+            check(rt.init(0L), "init succeeds");
+            checkEq("dev=0;auto_confirm=0", b.configs.get(HostCoreRuntime.CTL_DEV_FLAGS), "default dev_flags sent on init");
+
+            // First mount with empty list pins empty 0-mod baseline!
+            checkEq(0, rt.mountClots(List.of()), "empty mountClots returns 0");
+            check(rt.hasLocalBaselineClots() && rt.localBaselineClots().isEmpty(), "empty baseline pinned");
+            long ep1 = rt.packEpoch();
+            check(ep1 == 1L, "packEpoch bumped to 1");
+
+            // All 4 BMOD/BWIN/BMAC/BLNX fourccs enforce ABI and sdkSchemaHash.
+            java.io.PrintStream prevErr = System.err;
+            System.setErr(new java.io.PrintStream(new ByteArrayOutputStream(), true, StandardCharsets.UTF_8));
+            try {
+                for (int fc : fourccs) {
+                    Path badAbi = dir.resolve("bad-abi-" + Integer.toHexString(fc) + ".clot");
+                    Files.write(badAbi, buildBmodClotWithFourcc(fc, HostAbi.MC_26_4_1, 3, VersionPolicy.SDK_SCHEMA_HASH, "0.3.3"));
+                    checkEq(0, rt.mountClots(List.of(badAbi)), "bad ABI refused for fourcc 0x" + Integer.toHexString(fc));
+
+                    Path badSdk = dir.resolve("bad-sdk-" + Integer.toHexString(fc) + ".clot");
+                    Files.write(badSdk, buildBmodClotWithFourcc(fc, HostAbi.MC_26_4_1, 4, 0xDEAD_BEEF_CAFE_BABEL, "0.3.6"));
+                    checkEq(0, rt.mountClots(List.of(badSdk)), "bad SDK hash refused for fourcc 0x" + Integer.toHexString(fc));
+
+                    Path good = dir.resolve("good-" + Integer.toHexString(fc) + ".clot");
+                    Files.write(good, buildBmodClotWithFourcc(fc, HostAbi.MC_26_4_1, 4, VersionPolicy.SDK_SCHEMA_HASH, "0.3.6"));
+                    b.configs.remove("clot_path");
+                    checkEq(1, rt.mountClots(List.of(good)), "valid clot accepted for fourcc 0x" + Integer.toHexString(fc));
+                    check(!b.configs.containsKey("clot_path"), "post-init mountClots does not double-mount via clot_path");
+                }
+
+                // Corrupt/truncated .clot -> CLOT_MMET_READ_FAIL (fail closed).
+                Path corrupt = dir.resolve("corrupt.clot");
+                Files.write(corrupt, "not-a-clot".getBytes(StandardCharsets.US_ASCII));
+                checkEq(0, rt.mountClots(List.of(corrupt)), "corrupt clot refused");
+                check(rt.diagnostics().snapshot().stream().anyMatch(e -> "CLOT_MMET_READ_FAIL".equals(e.code())),
+                    "CLOT_MMET_READ_FAIL recorded");
+
+                // Missing MMET -> CLOT_MMET_MISSING (fail closed).
+                Path noMmet = dir.resolve("no-mmet.clot");
+                Files.write(noMmet, wrapBinAndOptionalMcntClot(null, buildMcnt(new String[] { "demo:x" })));
+                checkEq(0, rt.mountClots(List.of(noMmet)), "missing MMET clot refused");
+                check(rt.diagnostics().snapshot().stream().anyMatch(e -> "CLOT_MMET_MISSING".equals(e.code())),
+                    "CLOT_MMET_MISSING recorded");
+
+                // Malformed MMET (bad format version) -> CLOT_MMET_MISSING (fail closed).
+                byte[] badMmetBin = buildMmetBinSection(HostAbi.MC_26_4_1, 0L);
+                Xxh64.putLe32(badMmetBin, 36, 99);
+                Path badMmet = dir.resolve("bad-mmet.clot");
+                Files.write(badMmet, wrapBinAndOptionalMcntClot(badMmetBin, null));
+                checkEq(0, rt.mountClots(List.of(badMmet)), "malformed MMET clot refused");
+
+                // Malformed SECT_BIN_TABLES directory count -> CLOT_MMET_READ_FAIL (fail closed).
+                byte[] badDir = new byte[16];
+                Xxh64.putLe32(badDir, 0, 999);
+                Path badDirClot = dir.resolve("bad-dir.clot");
+                Files.write(badDirClot, wrapBinAndOptionalMcntClot(badDir, null));
+                checkEq(0, rt.mountClots(List.of(badDirClot)), "malformed SECT_BIN_TABLES refused");
+            } finally {
+                System.setErr(prevErr);
+            }
+
+            // Clearing *Defs + McntDefs.clearItemDefs() when remounting a pack with no MCNT.
+            Path withMcnt = dir.resolve("with-mcnt.clot");
+            Files.write(withMcnt, wrapBinAndOptionalMcntClot(
+                buildMmetBinSection(HostAbi.MC_26_4_1, 0x1234L),
+                buildMcnt(new String[] { "demo:widget" })
+            ));
+            checkEq(1, rt.mountClots(List.of(withMcnt)), "mounted MCNT clot");
+            check(rt.ensureContentLoaded() && rt.itemDefs().length == 1, "MCNT item loaded");
+            check(McntDefs.getItemDef(0) != null, "McntDefs.ITEM_DEFS populated");
+            String digestWithReq = rt.getVirtualPack().serverDataDigestHex();
+            check(!"00000000000000000000000000000000".equals(digestWithReq), "mountClots updates VirtualPackV2 digest");
+
+            Path noMcnt = dir.resolve("no-mcnt.clot");
+            Files.write(noMcnt, wrapBinAndOptionalMcntClot(buildMmetBinSection(HostAbi.MC_26_4_1, 0L), null));
+            checkEq(1, rt.mountClots(List.of(noMcnt)), "mounted no-MCNT clot");
+            check(!rt.ensureContentLoaded() && !rt.hasContentDefs(), "no-MCNT clears hasContentDefs");
+            checkEq(0, rt.itemDefs().length, "no-MCNT clears itemDefs");
+            checkEq(0, rt.blockDefs().length, "no-MCNT clears blockDefs");
+            checkEq(0, rt.entityDefs().length, "no-MCNT clears entityDefs");
+            checkEq(0, rt.effectDefs().length, "no-MCNT clears effectDefs");
+            checkEq(0, rt.soundDefs().length, "no-MCNT clears soundDefs");
+            checkEq(0, rt.creativeTabDefs().length, "no-MCNT clears creativeTabDefs");
+            check(McntDefs.getItemDef(0) == null, "no-MCNT clears McntDefs.ITEM_DEFS");
+            check(rt.localBaselineClots().isEmpty(), "baseline stayed empty across subsequent mounts");
+            long epBefore = rt.packEpoch();
+            checkEq(epBefore + 1L, rt.bumpPackEpoch(), "bumpPackEpoch is strictly monotonic");
+            checkEq(epBefore + 1L, rt.packEpoch(), "packEpoch matches bumpPackEpoch");
+
+            // Also test loadContentDefsFromMountedClots clearing pre-existing effects when no MCNT present.
+            rt.loadContentDefs(buildMcntWithEffects(new String[] { "demo:glow" }, new long[] { Xxh64.hash("demo:glow") }));
+            checkEq(1, rt.effectDefs().length, "effect loaded");
+            rt.loadContentDefsFromMountedClots();
+            checkEq(0, rt.effectDefs().length, "loadContentDefsFromMountedClots clears stale effectDefs when no MCNT");
+
+            // Non-empty baseline recorded on fresh runtime and kept immutable.
+            HostCoreRuntime rtBase = new HostCoreRuntime(new MockBackend(), dir.resolve("game2"), HostAbi.MC_26_4_1, true, false, false);
+            try {
+                checkEq(1, rtBase.mountClots(List.of(withMcnt)), "rtBase initial mount");
+                checkEq(List.of(withMcnt.toAbsolutePath()), rtBase.localBaselineClots(), "non-empty baseline recorded");
+                rtBase.mountClots(List.of(noMcnt));
+                checkEq(List.of(withMcnt.toAbsolutePath()), rtBase.localBaselineClots(), "non-empty baseline preserved");
+            } finally {
+                rtBase.shutdown();
+            }
+
+            // Reserved host channels blocked from mod registration/send/spoofing.
+            for (String ch : List.of(PackSyncCodec.CHANNEL_PACK_SYNC, PackSyncCodec.CHANNEL_CFG_SYNC, PackSyncCodec.CHANNEL_XRAY)) {
+                check(!rt.registerNetChannel(ch), "registerNetChannel blocks " + ch);
+                check(!rt.isNetChannelAllowed(ch), "isNetChannelAllowed blocks " + ch);
+                check(!rt.sendNetS2c(1L, ch, new byte[] { 1 }, 0, 1), "sendNetS2c blocks " + ch);
+                check(!rt.decodeAndEnqueueRemotePayload(false, 1L, ch, new byte[] { 1 }), "decodeAndEnqueue blocks direct " + ch);
+                byte[] spoofRaw = new byte[(int) HostAbi.PACKET_HEADER_BYTES + 1];
+                HostCoreRuntime.putLe64(spoofRaw, 0, Xxh64.hash(ch));
+                Xxh64.putLe32(spoofRaw, 12, 1);
+                check(!rt.decodeAndEnqueueRemotePayload(false, 1L, McntDefs.CHANNEL_MARROW_RAW, spoofRaw),
+                    "decodeAndEnqueue blocks marrow:raw spoof of " + ch);
+            }
+
+            // setControl / setControlBytes.
+            checkThrowsIae(() -> rt.setControl("marrow.xray", "1"), "setControl rejects non-ctl key");
+            checkThrowsIae(() -> rt.setControl("marrow.ctl.", "1"), "setControl rejects bare prefix");
+            checkThrowsIae(() -> rt.setControlBytes("marrow.ctl.cfg.server_apply", new byte[HostCoreRuntime.MAX_CONTROL_BYTES + 1]),
+                "setControlBytes rejects > 1 MiB");
+            checkEq(0, rt.setControl("marrow.ctl.pack.swap_abort", ""), "setControl forwards");
+            checkEq("", b.configs.get("marrow.ctl.pack.swap_abort"), "setControl value recorded");
+            checkEq(0, rt.setControlBytes("marrow.ctl.cfg.server_apply", rawBin), "setControlBytes forwards");
+            check(Arrays.equals(rawBin, b.configBytes.get("marrow.ctl.cfg.server_apply")), "setControlBytes raw bytes preserved");
+
+            // session_state forwarding, dedup, mutual exclusion, reset on disconnect, and graceful unsupported.
+            check(rt.publishSessionState(true, false), "session_state local_sp=1");
+            checkEq("local_sp=1;remote=0", b.configs.get(HostCoreRuntime.CTL_SESSION_STATE), "session_state SP format");
+            check(rt.isLocalSingleplayerSession() && !rt.isRemoteSession(), "session_state SP getters");
+            int calls = b.setConfigCalls.get();
+            check(rt.publishSessionState(true, false), "session_state dedup ok");
+            checkEq(calls, b.setConfigCalls.get(), "session_state dedup skips setConfig");
+            check(rt.publishSessionState(true, true), "session_state remote forces local_sp=0");
+            checkEq("local_sp=0;remote=1", b.configs.get(HostCoreRuntime.CTL_SESSION_STATE), "session_state remote format");
+            check(!rt.isLocalSingleplayerSession() && rt.isRemoteSession(), "session_state remote getters");
+            rt.onDisconnect();
+            checkEq("local_sp=0;remote=0", b.configs.get(HostCoreRuntime.CTL_SESSION_STATE), "onDisconnect clears session_state");
+            b.rejectConfigKey = HostCoreRuntime.CTL_SESSION_STATE;
+            b.rejectConfigRc = -2;
+            check(!rt.publishSessionState(true, false), "unsupported session_state returns false without throwing");
+            b.rejectConfigKey = null;
+            check(rt.publishSessionState(true, false), "session_state retries cleanly after rejection clears");
+
+            // VirtualPackV2.serverDataDigestHex() behavior.
+            VirtualPackV2 vp = new VirtualPackV2(HostAbi.MC_26_4_1);
+            String d0 = vp.serverDataDigestHex();
+            checkEq("00000000000000000000000000000000", d0, "empty vpack digest");
+            mountSingleVfsEntry(vp, 0, "data/demo/tags/item/a.json", "{\"values\":[]}");
+            String d1 = vp.serverDataDigestHex();
+            check(!d1.equals(d0), "data/ changes digest");
+            check(d1 == vp.serverDataDigestHex(), "digest cached on IndexSnapshot");
+            mountSingleVfsEntry(vp, 1, "assets/demo/lang/en_us.json", "{\"a\":\"b\"}");
+            checkEq(d1, vp.serverDataDigestHex(), "assets/ does not change serverDataDigestHex");
+            mountSingleVfsEntry(vp, 0, "data/demo/tags/item/a.json", "{\"values\":[\"minecraft:stone\"]}");
+            check(!d1.equals(vp.serverDataDigestHex()), "modified data/ changes digest");
+        } finally {
+            rt.shutdown();
+        }
+        checkEq(-1, rt.setControl("marrow.ctl.pack.swap_abort", ""), "setControl after shutdown returns -1");
+        checkEq(-1, rt.setControlBytes("marrow.ctl.cfg.server_apply", rawBin), "setControlBytes after shutdown returns -1");
+
+        // 5. Immutable -Dmarrow.dev and -Dmarrow.dev.auto_confirm + host-only property blocking + older mock rc < 0.
+        String prevDev = System.getProperty(HostCoreRuntime.PROP_DEV);
+        String prevAuto = System.getProperty(HostCoreRuntime.PROP_DEV_AUTO_CONFIRM);
+        try {
+            System.setProperty(HostCoreRuntime.PROP_DEV, "true");
+            System.setProperty(HostCoreRuntime.PROP_DEV_AUTO_CONFIRM, "1");
+            MockBackend bDev = new MockBackend();
+            HostCoreRuntime rtDev = new HostCoreRuntime(bDev, dir.resolve("dev-game"), HostAbi.MC_26_4_1, true, false, false);
+            try {
+                // Mutating system properties after construction must NOT affect rtDev.
+                System.setProperty(HostCoreRuntime.PROP_DEV, "false");
+                System.clearProperty(HostCoreRuntime.PROP_DEV_AUTO_CONFIRM);
+                check(rtDev.isDevMode() && rtDev.isDevAutoConfirm(), "dev flags immutable after startup");
+                check(rtDev.init(0L), "dev runtime init");
+                checkEq("dev=1;auto_confirm=1", bDev.configs.get(HostCoreRuntime.CTL_DEV_FLAGS),
+                    "forwarded dev_flags reflects startup values");
+                int before = bDev.setConfigCalls.get();
+                check(rtDev.publishDevFlags(), "publishDevFlags idempotent");
+                checkEq(before, bDev.setConfigCalls.get(), "publishDevFlags sends only once");
+
+                java.util.Properties props = new java.util.Properties();
+                props.setProperty("marrow.dev", "true");
+                props.setProperty("marrow.dev.auto_confirm", "true");
+                props.setProperty("marrow.cli", dir.resolve("marrow.exe").toString());
+                props.setProperty("marrow.registry", "https://marrowmc.com/registry/v1");
+                props.setProperty("marrow.allow-source-mods", "false");
+                props.setProperty("marrow.packsync.auto", "decline");
+                props.setProperty("marrow.server.manifest", "manifest.json");
+                props.setProperty("marrow.ctl.dev_flags", "dev=1;auto_confirm=1");
+                java.io.PrintStream pe = System.err;
+                ByteArrayOutputStream eb = new ByteArrayOutputStream();
+                System.setErr(new java.io.PrintStream(eb, true, StandardCharsets.UTF_8));
+                try {
+                    rtDev.forwardSystemProperties(props);
+                } finally {
+                    System.setErr(pe);
+                }
+                String warnText = eb.toString(StandardCharsets.UTF_8);
+                check(!bDev.configs.containsKey("dev") && !bDev.configs.containsKey("dev.auto_confirm")
+                    && !bDev.configs.containsKey("ctl.dev_flags") && !bDev.configs.containsKey("cli"),
+                    "host-only dev/ctl/cli props never forwarded");
+                checkEq(1, countOccurrences(warnText, "IGNORED_PROPERTY"),
+                    "only marrow.ctl.dev_flags triggers IGNORED_PROPERTY: " + warnText);
+                check(warnText.contains("marrow.ctl.dev_flags"), "IGNORED_PROPERTY names marrow.ctl.dev_flags");
+            } finally {
+                rtDev.shutdown();
+            }
+
+            // Older mock rejecting marrow.ctl.dev_flags does not fail init().
+            System.clearProperty(HostCoreRuntime.PROP_DEV);
+            System.clearProperty(HostCoreRuntime.PROP_DEV_AUTO_CONFIRM);
+            MockBackend bOld = new MockBackend();
+            bOld.rejectConfigKey = HostCoreRuntime.CTL_DEV_FLAGS;
+            bOld.rejectConfigRc = -2;
+            HostCoreRuntime rtOld = new HostCoreRuntime(bOld, dir.resolve("old-game"), HostAbi.MC_26_4_1, true, false, true);
+            try {
+                System.setProperty(HostCoreRuntime.PROP_DEV, "true");
+                check(!rtOld.isDevMode(), "false dev flag cannot be flipped true after startup");
+                check(rtOld.init(0L), "init succeeds when older mock rejects dev_flags");
+                check(rtOld.publishSessionState(true, true), "dedicated server accepts session_state");
+                checkEq("local_sp=0;remote=0", bOld.configs.get(HostCoreRuntime.CTL_SESSION_STATE),
+                    "dedicated server forces local_sp=0;remote=0");
+            } finally {
+                rtOld.shutdown();
+            }
+        } finally {
+            if (prevDev != null) System.setProperty(HostCoreRuntime.PROP_DEV, prevDev);
+            else System.clearProperty(HostCoreRuntime.PROP_DEV);
+            if (prevAuto != null) System.setProperty(HostCoreRuntime.PROP_DEV_AUTO_CONFIRM, prevAuto);
+            else System.clearProperty(HostCoreRuntime.PROP_DEV_AUTO_CONFIRM);
+        }
+
+        // 6. resolveMarrowCli: -Dmarrow.cli -> <dllDir>/marrow(.exe) -> <dllDir>/../bin/marrow(.exe) -> null.
+        Path cliRoot = Files.createDirectories(dir.resolve("cli-root"));
+        Path libDir = Files.createDirectories(cliRoot.resolve("lib"));
+        Path binDir = Files.createDirectories(cliRoot.resolve("bin"));
+        Path gameDir = Files.createDirectories(dir.resolve("cli-game"));
+        Path dll = Files.writeString(libDir.resolve("marrow.dll"), "dll");
+        Path gameDecoyWin = Files.writeString(gameDir.resolve("marrow.exe"), "decoy");
+        Path gameDecoyUnix = Files.writeString(gameDir.resolve("marrow"), "decoy");
+        gameDecoyWin.toFile().setExecutable(true);
+        gameDecoyUnix.toFile().setExecutable(true);
+
+        check(HostCoreRuntime.resolveMarrowCli(null, null, true) == null, "CLI null when no prop and no dll");
+        check(HostCoreRuntime.resolveMarrowCli(null, dll, true) == null, "CLI null when absent (never PATH/gameDir)");
+        check(HostCoreRuntime.resolveMarrowCli(null, dll, false) == null, "CLI unix null when absent");
+
+        // ../bin candidate.
+        Path binWin = Files.writeString(binDir.resolve("marrow.exe"), "bin");
+        Path binUnix = Files.writeString(binDir.resolve("marrow"), "bin");
+        binUnix.toFile().setExecutable(true);
+        checkEq(binWin.toAbsolutePath().normalize(), HostCoreRuntime.resolveMarrowCli(null, dll, true), "CLI ../bin win");
+        checkEq(binUnix.toAbsolutePath().normalize(), HostCoreRuntime.resolveMarrowCli(null, dll, false), "CLI ../bin unix");
+
+        // Sibling beats ../bin.
+        Path sibWin = Files.writeString(libDir.resolve("marrow.exe"), "sib");
+        Path sibUnix = Files.writeString(libDir.resolve("marrow"), "sib");
+        sibUnix.toFile().setExecutable(true);
+        checkEq(sibWin.toAbsolutePath().normalize(), HostCoreRuntime.resolveMarrowCli(null, dll, true), "CLI sibling win");
+        checkEq(sibUnix.toAbsolutePath().normalize(), HostCoreRuntime.resolveMarrowCli(null, dll, false), "CLI sibling unix");
+
+        // Explicit -Dmarrow.cli beats sibling; missing, directory, or relative fails closed (no fallback!).
+        Path explicit = Files.writeString(dir.resolve("custom-marrow.exe"), "exp");
+        explicit.toFile().setExecutable(true);
+        checkEq(explicit.toAbsolutePath().normalize(),
+            HostCoreRuntime.resolveMarrowCli(explicit.toAbsolutePath().toString(), dll, true), "CLI explicit wins");
+        check(HostCoreRuntime.resolveMarrowCli(dir.resolve("missing.exe").toAbsolutePath().toString(), dll, true) == null,
+            "CLI explicit missing fails closed");
+        check(HostCoreRuntime.resolveMarrowCli(libDir.toAbsolutePath().toString(), dll, true) == null,
+            "CLI explicit directory fails closed");
+        check(HostCoreRuntime.resolveMarrowCli("marrow.exe", dll, true) == null,
+            "CLI explicit relative path fails closed");
+
+        // Instance resolveMarrowCli ignores gameDir decoy.
+        String prevCli = System.getProperty(HostCoreRuntime.PROP_CLI);
+        System.clearProperty(HostCoreRuntime.PROP_CLI);
+        HostCoreRuntime rtCli = new HostCoreRuntime(new MockBackend(), gameDir, HostAbi.MC_26_4_1, true, false, false);
+        try {
+            check(rtCli.resolveMarrowCli() == null, "instance resolveMarrowCli ignores gameDir decoy");
+            rtCli.setNativeLibraryPath(dll);
+            Path resolved = rtCli.resolveMarrowCli();
+            check(resolved != null && resolved.getParent().equals(libDir.toAbsolutePath().normalize()),
+                "instance resolveMarrowCli finds sibling of bound native library");
+        } finally {
+            rtCli.shutdown();
+            if (prevCli != null) System.setProperty(HostCoreRuntime.PROP_CLI, prevCli);
+        }
     }
 
     private static void deleteRecursive(Path root) throws IOException {

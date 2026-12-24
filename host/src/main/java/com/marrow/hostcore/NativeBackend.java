@@ -48,6 +48,21 @@ public interface NativeBackend {
     long mmapClot(long slot, String clotPath);
     int reloadMod(long slot, String dllPath, String shadowDir);
     int setConfig(long flags, String key, String val);
+
+    /**
+     * Passes a UTF-8 {@code key} and raw binary {@code val} (pointer and exact byte length,
+     * without UTF-8 transcoding or NUL truncation) to {@code marrow_set_config}.
+     * Returns {@code -1} when unsupported by the backend or when {@code key} is null or empty.
+     */
+    default int setConfigBytes(long flags, String key, byte[] val) {
+        return -1;
+    }
+
+    /** Convenience overload of {@link #setConfigBytes(long, String, byte[])} with {@code flags = 0L}. */
+    default int setConfigBytes(String key, byte[] val) {
+        return setConfigBytes(0L, key, val);
+    }
+
     long query(long kind, long arg, long outAddr, long outCap);
     int threadEnter();
     void threadLeave();

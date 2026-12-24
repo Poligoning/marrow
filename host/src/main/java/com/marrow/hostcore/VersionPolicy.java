@@ -30,6 +30,54 @@ public final class VersionPolicy {
     public static final int FOURCC_MMET = 0x5445_4D4D;
     /** Little-endian FourCC {@code "BMOD"} in {@code SECT_BIN_TABLES}. */
     public static final int FOURCC_BMOD = 0x444F_4D42;
+    /** Little-endian FourCC {@code "BWIN"} in {@code SECT_BIN_TABLES} (Windows {@code .bmod}). */
+    public static final int FOURCC_BWIN = 0x4E49_5742;
+    /** Little-endian FourCC {@code "BMAC"} in {@code SECT_BIN_TABLES} (macOS {@code .bmod}). */
+    public static final int FOURCC_BMAC = 0x4341_4D42;
+    /** Little-endian FourCC {@code "BLNX"} in {@code SECT_BIN_TABLES} (Linux {@code .bmod}). */
+    public static final int FOURCC_BLNX = 0x584E_4C42;
+    /**
+     * Canonical SDK v3 service/opcode schema fingerprint (mirrors
+     * {@code packages/sdk/opcodes_gen.blood} {@code SDK_SCHEMA_HASH}).
+     */
+    public static final long SDK_SCHEMA_HASH = 0x3D717BA9B4839787L;
+    /**
+     * Verified additive ABI v4 {@code SDK_SCHEMA_HASH} prefix snapshots (mirrors
+     * {@code packages/sdk/opcodes_gen.blood} {@code is_compatible_sdk_schema_hash}).
+     */
+    private static final long[] COMPATIBLE_SDK_SCHEMA_HASHES = {
+        0x3D717BA9B4839787L,
+        0x4E4334C41CCFC5A3L,
+        0x6FD2F79DE4293254L,
+        0x6E2B532A79972E5EL,
+        0x04393F27529464E3L,
+        0x6B2EB085AE82C46CL,
+        0x0169688CC992D764L,
+        0xA948C1F3E0C4EE92L,
+        0xE9C0C37F0C3634E2L,
+        0xF8D420A21541E146L,
+        0x67E8573C303F5493L,
+        0x50A7C72DFA9E73EAL,
+        0xA4A286F2EE2BEE32L,
+        0x33065381A59280E0L,
+        0xA6D59BC456BDCE2CL,
+        0x401F8E54D26B0023L,
+        0xF500312FC3B2E8B3L,
+        0x73FD4470146AB7CDL,
+        0x664D7325EBF454C9L,
+        0xFC0840D14B39C34DL,
+        0xF774DC41F9F40B9DL,
+        0x0779CE308668042AL,
+        0xF76265F7C7C80850L,
+        0x68FAC8E77D66F1F1L,
+        0x6C6BDB50FDEA1EA3L,
+        0x57A83DF823EDF11FL,
+        0x445ABFAD2B0A9CFAL,
+        0x0E35FF827C5260FDL,
+        0xD4CB3CDF305D6FB0L,
+        0xB0DCC11B2FC9317AL,
+        0xADA51886094E9D5DL
+    };
     public static final int MMET_FORMAT_VERSION = 1;
     public static final int MMET_HEADER_BYTES = 48;
     public static final int MMET_MAX_VER_BYTES = 64;
@@ -123,13 +171,52 @@ public final class VersionPolicy {
         return new ClotMeta(mcCode, bmodAbi, sdkVer, netAbi, schemaHash, reqHash, dataVer, ver);
     }
 
-    /** Validates a {@code .clot}'s {@code MMET} record against the running host. */
+    /** Returns {@code true} when {@code fourcc} is any embedded {@code .bmod} subtable tag ({@code BMOD}/{@code BWIN}/{@code BMAC}/{@code BLNX}). */
+    public static boolean isBmodFourcc(int fourcc) {
+        return fourcc == FOURCC_BMOD
+            || fourcc == FOURCC_BWIN
+            || fourcc == FOURCC_BMAC
+            || fourcc == FOURCC_BLNX;
+    }
+
+    /**
+     * Returns {@code true} when {@code hash} equals {@link #SDK_SCHEMA_HASH} or a verified
+     * additive ABI v4 prefix snapshot from {@code packages/sdk/opcodes_gen.blood}.
+     */
+    public static boolean isCompatibleSdkSchemaHash(long hash) {
+        if (hash == 0L) {
+            return false;
+        }
+        for (long allowed : COMPATIBLE_SDK_SCHEMA_HASHES) {
+            if (allowed == hash) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Returns a copy of the compatible ABI v4 {@code SDK_SCHEMA_HASH} table for parity tests. */
+    static long[] compatibleSdkSchemaHashes() {
+        return COMPATIBLE_SDK_SCHEMA_HASHES.clone();
+    }
+
+    /**
+     * Validates a {@code .clot}'s {@code MMET} record against the running host, failing closed on
+     * missing or malformed metadata, mismatched Minecraft version, and (when {@code hasBmod} is
+     * {@code true}) mismatched {@code .bmod} ABI version or incompatible {@code sdkSchemaHash}.
+     */
     public static Verdict checkClotCompat(String fileName, ClotMeta meta, int hostMcCode, boolean hasBmod) {
         if (meta == null) {
-            return Verdict.OK;
+            String hint = hostMcCode != 0
+                ? "Re-fuse with 'marrow fuse --mc " + formatMc(hostMcCode) + "'."
+                : "Re-fuse with 'marrow fuse'.";
+            return new Verdict(
+                "CLOT_MMET_MISSING",
+                "Refused " + fileName + ": pack is missing valid MMET metadata. " + hint
+            );
         }
-        if (meta.mcCode() != 0 && hostMcCode != 0 && meta.mcCode() != hostMcCode) {
-            String packMc = formatMc(meta.mcCode());
+        if (hostMcCode != 0 && meta.mcCode() != hostMcCode) {
+            String packMc = meta.mcCode() != 0 ? formatMc(meta.mcCode()) : "unknown";
             String hostMc = formatMc(hostMcCode);
             return new Verdict(
                 "CLOT_MC_MISMATCH",
@@ -138,14 +225,27 @@ public final class VersionPolicy {
                     + ". Re-fuse with 'marrow fuse --mc " + hostMc + "' or launch a " + packMc + " instance."
             );
         }
-        if (hasBmod && meta.bmodAbiVersion() != 0 && meta.bmodAbiVersion() != BMOD_ABI_VERSION) {
-            String pver = meta.marrowVersion().isEmpty() ? "unknown" : meta.marrowVersion();
-            return new Verdict(
-                "CLOT_ABI_MISMATCH",
-                "Refused " + fileName + ": pack uses Marrow .bmod ABI v" + meta.bmodAbiVersion()
-                    + " (Marrow " + pver + "), but this host expects ABI v" + BMOD_ABI_VERSION
-                    + " (Marrow " + MARROW_VERSION + "). Rebuild the pack or switch to Marrow " + pver + "."
-            );
+        if (hasBmod) {
+            String pver = (meta.marrowVersion() == null || meta.marrowVersion().isEmpty())
+                ? "unknown"
+                : meta.marrowVersion();
+            if (meta.bmodAbiVersion() != BMOD_ABI_VERSION) {
+                return new Verdict(
+                    "CLOT_ABI_MISMATCH",
+                    "Refused " + fileName + ": pack uses Marrow .bmod ABI v" + meta.bmodAbiVersion()
+                        + " (Marrow " + pver + "), but this host expects ABI v" + BMOD_ABI_VERSION
+                        + " (Marrow " + MARROW_VERSION + "). Rebuild the pack or switch to Marrow " + pver + "."
+                );
+            }
+            if (!isCompatibleSdkSchemaHash(meta.sdkSchemaHash())) {
+                return new Verdict(
+                    "CLOT_SDK_MISMATCH",
+                    "Refused " + fileName + ": pack SDK schema hash " + hex64(meta.sdkSchemaHash())
+                        + " (Marrow " + pver + ") is incompatible with host SDK schema "
+                        + hex64(SDK_SCHEMA_HASH) + " (Marrow " + MARROW_VERSION
+                        + "). Rebuild the pack against a compatible Marrow SDK."
+                );
+            }
         }
         return Verdict.OK;
     }

@@ -938,6 +938,43 @@ public final class HostCoreRuntime {
     public static final long QUERY_LIGHTS = 20L;
     /** Additive {@code marrow_query} opcode claiming the next queued {@code POST /assets/reload} request. */
     public static final long QUERY_AGENT_ASSET_RELOAD = 21L;
+    /** Additive {@code marrow_query} opcode returning the 16-byte LE {@code cdylib} TLS/FLS budget tuple. */
+    public static final long QUERY_CDYLIB_BUDGET = 22L;
+    /** Additive {@code marrow_query} opcode returning live pack-swap status as UTF-8 JSON. */
+    public static final long QUERY_PACK_SWAP_STATUS_JSON = 23L;
+    /** Additive {@code marrow_query} opcode returning raw {@code SECT_CONTENT_DEFS} for one {@code clot_slot}. */
+    public static final long QUERY_CLOT_SLOT_MCNT = 24L;
+    /** Additive {@code marrow_query} opcode returning live X-Ray telemetry summary as UTF-8 JSON. */
+    public static final long QUERY_XRAY_JSON = 25L;
+    /** Additive {@code marrow_query} opcode returning the cached raw {@code MXR1} snapshot (max 32,800 B). */
+    public static final long QUERY_XRAY_SNAP = 26L;
+    /** Additive {@code marrow_query} opcode returning timeline/catch-up state as UTF-8 JSON. */
+    public static final long QUERY_TIMELINE_JSON = 27L;
+    /** Additive {@code marrow_query} opcode claiming the next queued timeline UI action as UTF-8 JSON. */
+    public static final long QUERY_TIMELINE_ACTION = 28L;
+    /** Additive {@code marrow_query} opcode claiming the next parked {@code /pack/*} request as UTF-8 JSON. */
+    public static final long QUERY_AGENT_PACK_LOAD = 29L;
+    /** Additive {@code marrow_query} opcode claiming the next queued local client system-chat notice. */
+    public static final long QUERY_CLIENT_NOTICE = 30L;
+    /** Additive {@code marrow_query} opcode returning live {@code PortBus} endpoints as UTF-8 JSON. */
+    public static final long QUERY_PORT_BUS_JSON = 31L;
+
+    /** Host-only control-key prefix dispatched via {@code marrow_set_config}. */
+    public static final String CTL_PREFIX = "marrow.ctl.";
+    /** Immutable startup dev-mode control key ({@code "dev=0|1;auto_confirm=0|1"}). */
+    public static final String CTL_DEV_FLAGS = "marrow.ctl.dev_flags";
+    /** Live session-kind control key ({@code "local_sp=0|1;remote=0|1"}). */
+    public static final String CTL_SESSION_STATE = "marrow.ctl.session_state";
+    /** Maximum byte length accepted for one {@code marrow.ctl.*} payload (1 MiB, mirrors {@code MAX_ABI_STR_BYTES}). */
+    public static final int MAX_CONTROL_BYTES = 1024 * 1024;
+    /** System property pointing at an explicit absolute {@code marrow} CLI binary path. */
+    public static final String PROP_CLI = "marrow.cli";
+    /** Startup-only system property enabling local singleplayer developer mode. */
+    public static final String PROP_DEV = "marrow.dev";
+    /** Startup-only system property skipping the per-session workbench agent confirmation prompt. */
+    public static final String PROP_DEV_AUTO_CONFIRM = "marrow.dev.auto_confirm";
+    /** Native runtime return code when {@code mrt_try_enter()} detects re-entry (mirrors {@code RT_ERR_REENTRANT}). */
+    private static final int RT_ERR_REENTRANT = -8;
     /** Config key used to report a completed {@code POST /assets/reload} outcome back to the agent. */
     public static final String CFG_AGENT_ASSET_RELOAD_RESULT = "agent.asset_reload_result";
     /** Maximum combined {@code updated} + {@code deleted} entries in one {@code POST /assets/reload} request. */
@@ -1227,6 +1264,15 @@ public final class HostCoreRuntime {
     private final Path[] discoveredClots = new Path[MAX_CLOT_SLOTS];
     private final List<String> forwardedConfigKeys = new ArrayList<String>();
 
+    private final boolean devMode;
+    private final boolean devAutoConfirm;
+    private final AtomicLong packEpoch = new AtomicLong(0L);
+    private volatile Path nativeLibraryPath;
+    private volatile List<Path> localBaselineClots;
+    private volatile boolean devFlagsPublished;
+    private volatile boolean warnedDevFlagsUnsupported;
+    private volatile int publishedSessionState = -1;
+    private volatile boolean warnedSessionStateUnsupported;
     private volatile int mountedClotCount;
     private volatile int discoveredClotCount;
     private volatile Msh2ShapeReader shapeReader;
@@ -1525,6 +1571,8 @@ public final class HostCoreRuntime {
         this.headless = headless;
         this.agentEnabled = agentEnabled;
         this.dedicatedServer = dedicatedServer;
+        this.devMode = parseBoolProperty(System.getProperty(PROP_DEV));
+        this.devAutoConfirm = parseBoolProperty(System.getProperty(PROP_DEV_AUTO_CONFIRM));
         this.diagRing = Objects.requireNonNull(diagRing, "diagRing");
         this.startNs = System.nanoTime();
 
@@ -2252,6 +2300,7 @@ public final class HostCoreRuntime {
         }
         publishBridgeAddresses();
         publishHostServiceCapsMask(computeHostServiceCapsMask(dedicatedServer, true));
+        publishDevFlags();
 
         int rc = backend.init(hostFrame.address(), glLoaderAddr);
         if (rc != 0) {
@@ -2344,9 +2393,13 @@ public final class HostCoreRuntime {
 
     private static final Set<String> KNOWN_HOST_ONLY_PROPERTIES = Set.of(
         "marrow.abi.strict",
+        "marrow.allow-source-mods",
         "marrow.allowWorldDowngrade",
         "marrow.backend",
+        PROP_CLI,
         "marrow.clot",
+        PROP_DEV,
+        PROP_DEV_AUTO_CONFIRM,
         "marrow.dll",
         "marrow.gamedir",
         "marrow.handshakeTimeoutTicks",
@@ -2359,9 +2412,12 @@ public final class HostCoreRuntime {
         "marrow.metal",
         "marrow.metal.dylib",
         "marrow.mvmap",
+        "marrow.packsync.auto",
         "marrow.probe.headless",
         "marrow.probe.terrainPending",
-        "marrow.server"
+        "marrow.registry",
+        "marrow.server",
+        "marrow.server.manifest"
     );
 
     /**
@@ -2556,8 +2612,13 @@ public final class HostCoreRuntime {
             || "cache".equals(ns)
             || "host".equals(ns)
             || "bridge".equals(ns)
+            || "cli".equals(ns)
+            || "ctl".equals(ns)
+            || "dev".equals(ns)
             || "lod".equals(ns)
             || "log".equals(ns)
+            || "packsync".equals(ns)
+            || "registry".equals(ns)
             || "java".equals(ns);
     }
 
@@ -2606,6 +2667,211 @@ public final class HostCoreRuntime {
             syncHooksMask();
         }
         return rc;
+    }
+
+    private static boolean parseBoolProperty(String raw) {
+        if (raw == null) {
+            return false;
+        }
+        String s = raw.trim();
+        return "true".equalsIgnoreCase(s) || "1".equals(s);
+    }
+
+    private static void requireControlKey(String key) {
+        if (key == null || !key.startsWith(CTL_PREFIX) || key.length() <= CTL_PREFIX.length()) {
+            throw new IllegalArgumentException("Control key must start with '" + CTL_PREFIX + "': " + key);
+        }
+    }
+
+    /**
+     * Sends a UTF-8 host-only {@code marrow.ctl.*} control command through {@code marrow_set_config}
+     * without invoking {@code applyHostConfig}. Returns the native status code, or {@code -1} when
+     * unbound or shut down.
+     */
+    public int setControl(String key, String value) {
+        requireControlKey(key);
+        String safeVal = value != null ? value : "";
+        if (safeVal.length() > MAX_CONTROL_BYTES
+            || (safeVal.length() > MAX_CONTROL_BYTES / 3
+                && safeVal.getBytes(StandardCharsets.UTF_8).length > MAX_CONTROL_BYTES)) {
+            throw new IllegalArgumentException("Control payload exceeds " + MAX_CONTROL_BYTES + " bytes for " + key);
+        }
+        if (shutdownDone || !backend.isBound()) {
+            return -1;
+        }
+        int rc = backend.setConfig(0L, key, safeVal);
+        if (rc >= 0 && initialized && !shutdownDone && hostFrame != null) {
+            syncHooksMask();
+        }
+        return rc;
+    }
+
+    /**
+     * Sends a binary-safe host-only {@code marrow.ctl.*} control command through
+     * {@link NativeBackend#setConfigBytes(long, String, byte[])} (no UTF-8 transcoding or NUL
+     * truncation). Returns the native status code, or {@code -1} when unbound, shut down, or
+     * unsupported by the backend.
+     */
+    public int setControlBytes(String key, byte[] value) {
+        requireControlKey(key);
+        if (value != null && value.length > MAX_CONTROL_BYTES) {
+            throw new IllegalArgumentException("Control payload exceeds " + MAX_CONTROL_BYTES + " bytes for " + key);
+        }
+        if (shutdownDone || !backend.isBound()) {
+            return -1;
+        }
+        int rc = backend.setConfigBytes(0L, key, value);
+        if (rc >= 0 && initialized && !shutdownDone && hostFrame != null) {
+            syncHooksMask();
+        }
+        return rc;
+    }
+
+    /**
+     * Forwards the immutable startup {@code -Dmarrow.dev} and {@code -Dmarrow.dev.auto_confirm}
+     * flags once via {@value #CTL_DEV_FLAGS}. Gracefully ignores negative return codes from older
+     * runtimes or mocks that do not yet implement {@code marrow.ctl.*}.
+     */
+    public synchronized boolean publishDevFlags() {
+        if (devFlagsPublished) {
+            return true;
+        }
+        if (shutdownDone || !backend.isBound()) {
+            return false;
+        }
+        String payload = "dev=" + (devMode ? '1' : '0') + ";auto_confirm=" + (devAutoConfirm ? '1' : '0');
+        int rc = backend.setConfig(0L, CTL_DEV_FLAGS, payload);
+        if (rc == 0) {
+            devFlagsPublished = true;
+            return true;
+        }
+        if (rc == -3) {
+            devFlagsPublished = true;
+            return false;
+        }
+        if (rc != RT_ERR_REENTRANT && !warnedDevFlagsUnsupported) {
+            warnedDevFlagsUnsupported = true;
+            String msg = "Native backend did not accept " + CTL_DEV_FLAGS + " (rc=" + rc + ")";
+            if (devMode) {
+                diagRing.warn("CTL_DEV_FLAGS_UNSUPPORTED", msg);
+            } else {
+                diagRing.info("CTL_DEV_FLAGS_UNSUPPORTED", msg);
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Publishes {@value #CTL_SESSION_STATE} ({@code "local_sp=0|1;remote=0|1"}) when the session
+     * state changes. Dedicated servers and remote sessions always force {@code local_sp=0}.
+     * Gracefully handles older runtimes or mocks that reject {@code marrow.ctl.*}.
+     */
+    public boolean publishSessionState(boolean localSingleplayer, boolean remote) {
+        if (shutdownDone || !backend.isBound()) {
+            return false;
+        }
+        boolean effectiveRemote = !dedicatedServer && remote;
+        boolean effectiveLocalSp = !dedicatedServer && !effectiveRemote && localSingleplayer;
+        int code = (effectiveLocalSp ? 1 : 0) | (effectiveRemote ? 2 : 0);
+        if (code == publishedSessionState) {
+            return true;
+        }
+        String payload = "local_sp=" + (effectiveLocalSp ? '1' : '0') + ";remote=" + (effectiveRemote ? '1' : '0');
+        int rc = backend.setConfig(0L, CTL_SESSION_STATE, payload);
+        if (rc == 0) {
+            publishedSessionState = code;
+            if (initialized && !shutdownDone && hostFrame != null) {
+                syncHooksMask();
+            }
+            return true;
+        }
+        if (rc != RT_ERR_REENTRANT && !warnedSessionStateUnsupported) {
+            warnedSessionStateUnsupported = true;
+            diagRing.info(
+                "CTL_SESSION_STATE_UNSUPPORTED",
+                "Native backend did not accept " + CTL_SESSION_STATE + " (rc=" + rc + ")"
+            );
+        }
+        return false;
+    }
+
+    /** Returns {@code true} when the last accepted {@value #CTL_SESSION_STATE} was local unpublished singleplayer. */
+    public boolean isLocalSingleplayerSession() {
+        int s = publishedSessionState;
+        return s >= 0 && (s & 1) != 0;
+    }
+
+    /** Returns {@code true} when the last accepted {@value #CTL_SESSION_STATE} was a remote server session. */
+    public boolean isRemoteSession() {
+        int s = publishedSessionState;
+        return s >= 0 && (s & 2) != 0;
+    }
+
+    /** Records the bound native {@code marrow} shared-library path for {@link #resolveMarrowCli()}. */
+    public void setNativeLibraryPath(Path dllPath) {
+        this.nativeLibraryPath = dllPath != null ? dllPath.toAbsolutePath().normalize() : null;
+    }
+
+    /** Returns the bound native {@code marrow} shared-library path, or {@code null} when unset. */
+    public Path nativeLibraryPath() {
+        return this.nativeLibraryPath;
+    }
+
+    /**
+     * Resolves the trusted {@code marrow} CLI binary strictly in order:
+     * {@code -Dmarrow.cli} (must be absolute and valid; fails closed if set and unusable),
+     * {@code <dllDir>/marrow(.exe)}, then {@code <dllDir>/../bin/marrow(.exe)}.
+     * Never searches {@code gameDir} or {@code PATH}. Returns {@code null} when absent.
+     */
+    public Path resolveMarrowCli() {
+        return resolveMarrowCli(System.getProperty(PROP_CLI), this.nativeLibraryPath);
+    }
+
+    /** Resolves the trusted {@code marrow} CLI binary without searching {@code gameDir} or {@code PATH}. */
+    public static Path resolveMarrowCli(String cliProp, Path nativeLibPath) {
+        boolean isWindows = System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
+        return resolveMarrowCli(cliProp, nativeLibPath, isWindows);
+    }
+
+    static Path resolveMarrowCli(String cliProp, Path nativeLibPath, boolean isWindows) {
+        if (cliProp != null && !cliProp.trim().isEmpty()) {
+            final Path explicit;
+            try {
+                explicit = Paths.get(cliProp.trim());
+            } catch (InvalidPathException e) {
+                return null;
+            }
+            if (!explicit.isAbsolute()) {
+                return null;
+            }
+            Path norm = explicit.normalize();
+            return isUsableCliBinary(norm, isWindows) ? norm : null;
+        }
+        if (nativeLibPath == null) {
+            return null;
+        }
+        Path dllAbs = nativeLibPath.toAbsolutePath().normalize();
+        Path dllDir = Files.isDirectory(dllAbs) ? dllAbs : dllAbs.getParent();
+        if (dllDir == null) {
+            return null;
+        }
+        String exeName = isWindows ? "marrow.exe" : "marrow";
+        Path sibling = dllDir.resolve(exeName).normalize();
+        if (isUsableCliBinary(sibling, isWindows)) {
+            return sibling;
+        }
+        Path parent = dllDir.getParent();
+        if (parent != null) {
+            Path binCandidate = parent.resolve("bin").resolve(exeName).normalize();
+            if (isUsableCliBinary(binCandidate, isWindows)) {
+                return binCandidate;
+            }
+        }
+        return null;
+    }
+
+    private static boolean isUsableCliBinary(Path candidate, boolean isWindows) {
+        return Files.isRegularFile(candidate) && (isWindows || Files.isExecutable(candidate));
     }
 
     private boolean sendConfig(long flags, String key, String val) {
@@ -3307,10 +3573,13 @@ public final class HostCoreRuntime {
         mountedClotCount = 0;
         discoveredClotCount = 0;
         requiredPackHash = 0L;
-        contentLoaded = false;
-        hasContentDefs = false;
+        clearContentDefs();
         virtualPack.clear();
         if (paths == null || paths.isEmpty()) {
+            if (localBaselineClots == null) {
+                localBaselineClots = List.of();
+            }
+            bumpPackEpoch();
             return 0;
         }
         long t0 = System.nanoTime();
@@ -3351,40 +3620,37 @@ public final class HostCoreRuntime {
         int reqHashCount = 0;
         for (int i = 0; i < existing.size(); i++) {
             Path abs = existing.get(i);
-            long clotReqHash = 0L;
+            long clotReqHash;
             try {
-                byte[] mmetRaw = ClotReader.readBinSubtable(abs, VersionPolicy.FOURCC_MMET);
-                if (mmetRaw != null) {
-                    VersionPolicy.ClotMeta meta = VersionPolicy.decodeMmet(mmetRaw);
-                    boolean hasBmod = ClotReader.readBinSubtable(abs, VersionPolicy.FOURCC_BMOD) != null;
-                    String fn = abs.getFileName() != null ? abs.getFileName().toString() : abs.toString();
-                    VersionPolicy.Verdict v = VersionPolicy.checkClotCompat(fn, meta, this.mcVersion, hasBmod);
-                    if (!v.ok()) {
-                        recordLoadFailure(v.code(), HostDiagRing.NO_MOD_SLOT, v.message());
-                        continue;
-                    }
-                    if (meta != null) {
-                        clotReqHash = meta.requiredPackHash();
-                    }
+                ClotReader.ClotCompatInfo info = ClotReader.inspectCompat(abs);
+                VersionPolicy.ClotMeta meta = VersionPolicy.decodeMmet(info.mmetRaw());
+                String fn = abs.getFileName() != null ? abs.getFileName().toString() : abs.toString();
+                VersionPolicy.Verdict v = VersionPolicy.checkClotCompat(fn, meta, this.mcVersion, info.hasBmod());
+                if (!v.ok()) {
+                    recordLoadFailure(v.code(), HostDiagRing.NO_MOD_SLOT, v.message());
+                    continue;
                 }
+                clotReqHash = meta.requiredPackHash();
             } catch (IOException | IllegalArgumentException e) {
-                diagRing.warn("CLOT_MMET_READ_FAIL", "Could not read MMET from " + abs + ": " + e.getMessage());
-            }
-            if (clotReqHash != 0L) {
-                reqHashes[reqHashCount++] = clotReqHash;
+                recordLoadFailure(
+                    "CLOT_MMET_READ_FAIL",
+                    HostDiagRing.NO_MOD_SLOT,
+                    "Refused " + abs + ": could not read MMET: " + e.getMessage()
+                );
+                continue;
             }
             int discSlot = disc++;
             discoveredClots[discSlot] = abs;
             if (backend.isBound()) {
+                // marrow_mmap_clot records core.clot_paths[slot] directly; do not also emit
+                // setConfig("clot_path[.N]"), which triggers a second native mount post-init.
                 long mapped = backend.mmapClot(mounted, abs.toString());
                 if (mapped > 0L) {
                     int slot = mounted;
-                    String cfgKey = slot == 0 ? "clot_path" : ("clot_path." + slot);
-                    int rc = backend.setConfig(0L, cfgKey, abs.toString());
-                    if (rc < 0) {
-                        diagRing.warn("CLOT_CONFIG_WARN", "setConfig failed for " + cfgKey + " rc=" + rc);
-                    }
                     mountedClots[mounted++] = abs;
+                    if (clotReqHash != 0L) {
+                        reqHashes[reqHashCount++] = clotReqHash;
+                    }
                     mountVirtualPackSlot(slot, abs);
                 } else {
                     recordLoadFailure(
@@ -3394,12 +3660,24 @@ public final class HostCoreRuntime {
                     );
                 }
             } else {
+                if (clotReqHash != 0L) {
+                    reqHashes[reqHashCount++] = clotReqHash;
+                }
                 mountVirtualPackSlot(discSlot, abs);
             }
         }
         requiredPackHash = combineRequiredPackHashes(reqHashes, reqHashCount);
+        virtualPack.setRequiredPackHash(requiredPackHash);
         discoveredClotCount = disc;
         mountedClotCount = mounted;
+        if (localBaselineClots == null) {
+            int baseCount = backend.isBound() ? mounted : disc;
+            Path[] baseSrc = backend.isBound() ? mountedClots : discoveredClots;
+            localBaselineClots = baseCount == 0
+                ? List.of()
+                : List.copyOf(Arrays.asList(Arrays.copyOf(baseSrc, baseCount)));
+        }
+        bumpPackEpoch();
         if (mounted > 0) {
             hostFrame.putLong(HostAbi.HF_CLOT_MMAP_US, Math.max(1L, (System.nanoTime() - t0) / 1000L));
             syncHooksMask();
@@ -3702,6 +3980,21 @@ public final class HostCoreRuntime {
         }
     }
 
+    /** Clears all decoded {@code MCNT} content tables, block shapes, and {@link McntDefs} item definitions. */
+    public synchronized void clearContentDefs() {
+        this.blockDefs = new McntDefs.BlockDef[0];
+        this.itemDefs = new ItemDef88[0];
+        this.itemDefsByHash = Collections.emptyMap();
+        this.entityDefs = new McntDefs.EntityDef[0];
+        this.effectDefs = new McntDefs.EffectDef[0];
+        this.soundDefs = new McntDefs.SoundDef[0];
+        this.creativeTabDefs = new McntDefs.CreativeTabDef[0];
+        this.shapeReader = Msh2ShapeReader.empty();
+        this.contentLoaded = false;
+        this.hasContentDefs = false;
+        McntDefs.clearItemDefs();
+    }
+
     /**
      * Loads optional {@code MCNT} content definitions from the merged native query section when
      * available, or from every mounted {@code .clot} containing {@code MCNT} using cumulative
@@ -3710,7 +4003,11 @@ public final class HostCoreRuntime {
     public void loadContentDefsFromMountedClots() {
         byte[] raw = queryBytes(HostAbi.QUERY_CLOT_SECTION, SECT_CONTENT_DEFS);
         if (raw != null && raw.length > 0) {
-            loadContentDefs(raw, 0);
+            if (raw.length >= ItemDef88.MCNT_HEADER_BYTES && Xxh64.le32(raw, 0) == ItemDef88.MCNT_MAGIC) {
+                loadContentDefs(raw, 0);
+            } else {
+                clearContentDefs();
+            }
             return;
         }
         List<Path> clots = activeClotPaths();
@@ -3728,6 +4025,9 @@ public final class HostCoreRuntime {
             } catch (IOException | IllegalArgumentException e) {
                 diagRing.warn("CLOT_MCNT_READ_FAIL", "Failed reading MCNT from " + clot + ": " + e.getMessage());
             }
+        }
+        if (replace) {
+            clearContentDefs();
         }
     }
 
@@ -4548,6 +4848,9 @@ public final class HostCoreRuntime {
     private void stopServerInternal(boolean preservePendingWorldLoadChunks, Path targetWorldDir, boolean flushSave) {
         resetNetC2sDrainSchedule();
         flushAndClearWorldDir(targetWorldDir, flushSave);
+        if (publishedSessionState > 0) {
+            publishSessionState(false, false);
+        }
         lastPublishedWorldProbeJson = null;
         lastPublishedServerStateJson = null;
         lastBlockBreakSuppressVanillaDrops.set(false);
@@ -8498,6 +8801,21 @@ public final class HostCoreRuntime {
     public boolean isHeadless() { return headless; }
     public boolean isAgentEnabled() { return agentEnabled; }
     public boolean isDedicatedServer() { return dedicatedServer; }
+    /** Returns the immutable startup {@code -Dmarrow.dev} flag (captured once at construction). */
+    public boolean isDevMode() { return devMode; }
+    /** Returns the immutable startup {@code -Dmarrow.dev.auto_confirm} flag (captured once at construction). */
+    public boolean isDevAutoConfirm() { return devAutoConfirm; }
+    /** Returns the immutable list of {@code .clot} paths recorded on the first {@link #mountClots} call. */
+    public List<Path> localBaselineClots() {
+        List<Path> base = localBaselineClots;
+        return base != null ? base : List.of();
+    }
+    /** Returns {@code true} once the initial local baseline {@code .clot} list has been recorded. */
+    public boolean hasLocalBaselineClots() { return localBaselineClots != null; }
+    /** Returns the monotonic pack epoch incremented on every pack mount or swap. */
+    public long packEpoch() { return packEpoch.get(); }
+    /** Atomically increments and returns the monotonic pack epoch. */
+    public long bumpPackEpoch() { return packEpoch.incrementAndGet(); }
     public boolean isInitialized() { return initialized; }
     public boolean isShutdown() { return shutdownDone; }
     public boolean isHudActive() { return hudActive; }
@@ -12010,7 +12328,7 @@ public final class HostCoreRuntime {
         if (shutdownDone || channel == null || channel.isEmpty() || payload == null) {
             return false;
         }
-        if (WorldIdentity.isReservedChannel(channel)) {
+        if (WorldIdentity.isReservedChannel(channel) || PackSyncCodec.isReservedChannel(channel)) {
             diagRing.warn("NET_RESERVED_CHANNEL", "Rejected mod S2C send on reserved channel='" + channel + "'");
             return false;
         }
@@ -12144,8 +12462,8 @@ public final class HostCoreRuntime {
             drained++;
             target = (int) meta[0];
             long chanHash = meta[2];
-            if (WorldIdentity.isReservedChannelHash(chanHash)) {
-                diagRing.warn("NET_RESERVED_CHANNEL", "Dropped mod S2C packet targeting reserved channel marrow:world_id");
+            if (WorldIdentity.isReservedChannelHash(chanHash) || PackSyncCodec.isReservedChannelHash(chanHash)) {
+                diagRing.warn("NET_RESERVED_CHANNEL", "Dropped mod S2C packet targeting reserved host channel");
                 allOk = false;
                 if (target == NET_TARGET_TRACKING) { sentTracking = true; break; }
                 continue;
@@ -12277,8 +12595,8 @@ public final class HostCoreRuntime {
             drained++;
             int senderId = (int) meta[0];
             long chanHash = meta[2];
-            if (WorldIdentity.isReservedChannelHash(chanHash)) {
-                diagRing.warn("NET_RESERVED_CHANNEL", "Dropped mod C2S packet targeting reserved channel marrow:world_id");
+            if (WorldIdentity.isReservedChannelHash(chanHash) || PackSyncCodec.isReservedChannelHash(chanHash)) {
+                diagRing.warn("NET_RESERVED_CHANNEL", "Dropped mod C2S packet targeting reserved host channel");
                 allOk = false;
                 continue;
             }
@@ -12479,6 +12797,7 @@ public final class HostCoreRuntime {
     public boolean registerNetChannel(String channelId) {
         if (shutdownDone || !McntDefs.isValidChannelId(channelId)
                 || WorldIdentity.isReservedChannel(channelId)
+                || PackSyncCodec.isReservedChannel(channelId)
                 || BulkNetScheduler.CHANNEL.equals(channelId)) {
             return false;
         }
@@ -12506,6 +12825,7 @@ public final class HostCoreRuntime {
     public boolean isNetChannelAllowed(String channelId) {
         if (channelId == null || !McntDefs.isValidChannelId(channelId)
                 || WorldIdentity.isReservedChannel(channelId)
+                || PackSyncCodec.isReservedChannel(channelId)
                 || BulkNetScheduler.CHANNEL.equals(channelId)) {
             return false;
         }
@@ -12533,7 +12853,9 @@ public final class HostCoreRuntime {
         if (shutdownDone || channel == null || channel.isEmpty() || wireData == null) {
             return false;
         }
-        if ((serverToClient && dedicatedServer) || BulkNetScheduler.CHANNEL.equals(channel)) {
+        if ((serverToClient && dedicatedServer)
+                || BulkNetScheduler.CHANNEL.equals(channel)
+                || PackSyncCodec.isReservedChannel(channel)) {
             return false;
         }
         final long chanHash;
@@ -12547,8 +12869,8 @@ public final class HostCoreRuntime {
                 return false;
             }
             chanHash = Xxh64.le64(wireData, 0);
-            if (WorldIdentity.isReservedChannelHash(chanHash)) {
-                diagRing.warn("NET_RESERVED_CHANNEL", "Rejected inbound marrow:raw frame for reserved channel marrow:world_id");
+            if (WorldIdentity.isReservedChannelHash(chanHash) || PackSyncCodec.isReservedChannelHash(chanHash)) {
+                diagRing.warn("NET_RESERVED_CHANNEL", "Rejected inbound marrow:raw frame for reserved host channel");
                 return false;
             }
             if (chanHash == BulkNetScheduler.CHANNEL_HASH) {
@@ -13931,6 +14253,52 @@ public final class HostCoreRuntime {
                     throw new IllegalArgumentException("Clot section " + sectIdx + " exceeds 64 MiB: " + bound.byteLen);
                 }
                 return readFullyAt(raf, bound.offset, (int) bound.byteLen);
+            }
+        }
+
+        record ClotCompatInfo(byte[] mmetRaw, boolean hasBmod) {}
+
+        /**
+         * Verifies the {@code .clot} header and BLAKE3 digest once, extracts the {@code MMET}
+         * subtable (if present), and checks whether any {@code BMOD}/{@code BWIN}/{@code BMAC}/{@code BLNX}
+         * subtable is listed in {@code SECT_BIN_TABLES} without loading native module bytes into heap.
+         */
+        static ClotCompatInfo inspectCompat(Path clotPath) throws IOException {
+            try (RandomAccessFile raf = new RandomAccessFile(clotPath.toFile(), "r")) {
+                byte[] hdr = readAndVerifyHeader(raf);
+                SectionBound bound = sectionBound(hdr, SECT_BIN_TABLES);
+                if (bound == null) {
+                    return new ClotCompatInfo(null, false);
+                }
+                if (bound.byteLen < 16L) {
+                    throw new IllegalArgumentException("Truncated SECT_BIN_TABLES header: " + bound.byteLen);
+                }
+                byte[] head16 = readFullyAt(raf, bound.offset, 16);
+                long count = Integer.toUnsignedLong(Xxh64.le32(head16, 0));
+                if (count > CLOT_MAX_BIN_ENTRIES || count * 16L > bound.byteLen - 16L) {
+                    throw new IllegalArgumentException("Malformed SECT_BIN_TABLES entry count: " + count);
+                }
+                if (count == 0L) {
+                    return new ClotCompatInfo(null, false);
+                }
+                byte[] dir = readFullyAt(raf, bound.offset + 16L, (int) (count * 16L));
+                byte[] mmetRaw = null;
+                boolean hasBmod = false;
+                for (int i = 0; i < (int) count; i++) {
+                    int e = i * 16;
+                    int fourcc = Xxh64.le32(dir, e);
+                    if (VersionPolicy.isBmodFourcc(fourcc)) {
+                        hasBmod = true;
+                    } else if (fourcc == VersionPolicy.FOURCC_MMET && mmetRaw == null) {
+                        long off = Integer.toUnsignedLong(Xxh64.le32(dir, e + 4));
+                        long len = Integer.toUnsignedLong(Xxh64.le32(dir, e + 8));
+                        if (off > bound.byteLen || len > bound.byteLen - off || len > 4096L) {
+                            throw new IllegalArgumentException("MMET subtable slice out of bounds");
+                        }
+                        mmetRaw = readFullyAt(raf, bound.offset + off, (int) len);
+                    }
+                }
+                return new ClotCompatInfo(mmetRaw, hasBmod);
             }
         }
 

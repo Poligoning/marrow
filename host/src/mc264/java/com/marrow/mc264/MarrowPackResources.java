@@ -141,13 +141,22 @@ public final class MarrowPackResources extends AbstractPackMetadataResources imp
         // Backed by HostCoreRuntime's retained VirtualPackV2.
     }
 
+    /**
+     * Returns the deterministic {@link KnownPack} version string for {@code vpack}'s active
+     * server-data digest so distinct packs never collide in {@code SynchronizeRegistriesTask}.
+     */
+    public static String knownPackVersion(VirtualPackV2 vpack) {
+        Objects.requireNonNull(vpack, "vpack");
+        return vpack.serverDataDigestHex();
+    }
+
     /** Creates a required, top-positioned {@link RepositorySource} for {@code type}. */
     public static RepositorySource repositorySource(VirtualPackV2 vpack, PackType type) {
         Objects.requireNonNull(vpack, "vpack");
         Objects.requireNonNull(type, "type");
         return consumer -> {
             Optional<KnownPack> known = type == PackType.SERVER_DATA
-                ? Optional.of(new KnownPack(McntDefs.KNOWN_PACK_NAMESPACE, McntDefs.KNOWN_PACK_ID, McntDefs.KNOWN_PACK_VERSION))
+                ? Optional.of(new KnownPack(McntDefs.KNOWN_PACK_NAMESPACE, McntDefs.KNOWN_PACK_ID, knownPackVersion(vpack)))
                 : Optional.empty();
             PackLocationInfo loc = new PackLocationInfo(
                 PACK_ID,

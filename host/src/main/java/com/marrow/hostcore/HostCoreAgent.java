@@ -1318,6 +1318,7 @@ public final class HostCoreAgent {
                     runtime.diagnostics().error("NATIVE_BIND_FAIL", msg);
                     throw new IllegalStateException(msg);
                 }
+                runtime.setNativeLibraryPath(dll);
                 runtime.verifyNativeAbi();
                 runtime.forwardSystemProperties();
             } else {

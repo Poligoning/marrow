@@ -545,6 +545,57 @@ final class FfmNativeBackend implements NativeBackend {
         return invokeTwoUtf8("setConfig", h.setCfg, flags, key, val);
     }
 
+    @Override
+    public int setConfigBytes(long flags, String key, byte[] val) {
+        Handles h = this.handles;
+        if (h == null || key == null || key.isEmpty()) {
+            return -1;
+        }
+        byte[] b2 = (val == null || val.length == 0) ? EMPTY_BYTES : val;
+        try {
+            if ((long) key.length() + (long) b2.length <= SCRATCH_BYTES) {
+                Scratch buf = SCRATCH.get();
+                if (!buf.inUse) {
+                    buf.inUse = true;
+                    MemorySegment seg = buf.seg;
+                    try {
+                        int len1 = tryWriteAscii(key, seg, 0L);
+                        if (len1 >= 0) {
+                            long base = seg.address();
+                            long p1 = len1 == 0 ? 0L : base;
+                            long p2 = b2.length == 0 ? 0L : base + len1;
+                            if (b2.length > 0) {
+                                MemorySegment.copy(b2, 0, seg, JAVA_BYTE, len1, b2.length);
+                            }
+                            return (int) h.setCfg.invokeExact(flags, p1, (long) len1, p2, (long) b2.length);
+                        }
+                        byte[] b1 = key.getBytes(StandardCharsets.UTF_8);
+                        if ((long) b1.length + (long) b2.length <= SCRATCH_BYTES) {
+                            long base = seg.address();
+                            long p1 = b1.length == 0 ? 0L : base;
+                            long p2 = b2.length == 0 ? 0L : base + b1.length;
+                            if (b1.length > 0) {
+                                MemorySegment.copy(b1, 0, seg, JAVA_BYTE, 0L, b1.length);
+                            }
+                            if (b2.length > 0) {
+                                MemorySegment.copy(b2, 0, seg, JAVA_BYTE, b1.length, b2.length);
+                            }
+                            return (int) h.setCfg.invokeExact(flags, p1, (long) b1.length, p2, (long) b2.length);
+                        }
+                        return invokeTwoUtf8Spill(h.setCfg, flags, b1, b2);
+                    } finally {
+                        buf.inUse = false;
+                        Reference.reachabilityFence(seg);
+                    }
+                }
+            }
+            return invokeTwoUtf8Spill(h.setCfg, flags, key.getBytes(StandardCharsets.UTF_8), b2);
+        } catch (Throwable t) {
+            handleError("setConfigBytes", t);
+            return -1;
+        }
+    }
+
     private static int invokeTwoUtf8(String op, MethodHandle fn, long first, String s1, String s2) {
         int n1 = s1.length();
         int n2 = (s2 == null) ? 0 : s2.length();

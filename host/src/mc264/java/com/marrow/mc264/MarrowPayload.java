@@ -31,15 +31,36 @@ public record MarrowPayload(Type<MarrowPayload> type, byte[] data) implements Cu
         return new Type<>(Identifier.parse(channelId));
     }
 
-    /** Creates a bounded {@link StreamCodec} reading and writing the remaining payload bytes. */
+    /** Creates a bounded {@link StreamCodec} capped at {@link #MAX_PAYLOAD_BYTES} (S2C, 1 MiB). */
     public static StreamCodec<FriendlyByteBuf, MarrowPayload> codecFor(Type<MarrowPayload> type) {
+        return codecFor(type, MAX_PAYLOAD_BYTES);
+    }
+
+    /**
+     * Creates a bounded {@link StreamCodec} reading and writing the remaining payload bytes,
+     * enforcing {@code maxBytes} before allocating the destination {@code byte[]}.
+     */
+    public static StreamCodec<FriendlyByteBuf, MarrowPayload> codecFor(Type<MarrowPayload> type, int maxBytes) {
         Objects.requireNonNull(type, "type");
+        if (maxBytes < 0 || maxBytes > MAX_PAYLOAD_BYTES) {
+            throw new IllegalArgumentException(
+                "maxBytes must be in [0, " + MAX_PAYLOAD_BYTES + "]: " + maxBytes
+            );
+        }
         return CustomPacketPayload.codec(
-            (payload, buf) -> buf.writeBytes(payload.data()),
+            (payload, buf) -> {
+                byte[] data = payload.data();
+                if (data.length > maxBytes) {
+                    throw new IllegalArgumentException(
+                        "Outgoing payload exceeds " + maxBytes + " bytes: " + data.length
+                    );
+                }
+                buf.writeBytes(data);
+            },
             buf -> {
                 int len = buf.readableBytes();
-                if (len > MAX_PAYLOAD_BYTES) {
-                    throw new IllegalArgumentException("Incoming payload exceeds " + MAX_PAYLOAD_BYTES + " bytes: " + len);
+                if (len < 0 || len > maxBytes) {
+                    throw new IllegalArgumentException("Incoming payload exceeds " + maxBytes + " bytes: " + len);
                 }
                 byte[] bytes = new byte[len];
                 buf.readBytes(bytes);

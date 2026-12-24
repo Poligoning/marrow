@@ -475,6 +475,7 @@ public final class VirtualPackV2 {
     private int lastLoggedDeferredLoot;
     private int lastLoggedDeferredHash;
     private volatile Path gameDir;
+    private volatile long requiredPackHash;
 
     private volatile Map<String, byte[]> devOverrides = Collections.emptyMap();
     private long devOverrideBytes;
@@ -1000,6 +1001,7 @@ public final class VirtualPackV2 {
             devOverrideBytes = 0L;
             slotsSnapshot = empty;
             publishedSlots = new PublishedSlots(empty, devOverrides);
+            requiredPackHash = 0L;
             indexSnapshot = null;
             lastLoggedDeferredTotal = 0;
             lastLoggedDeferredRegistry = 0;
@@ -2089,6 +2091,91 @@ public final class VirtualPackV2 {
      */
     public Map<String, String> unloadedServerData() {
         return ensureIndex().unloadedServerDataReasons;
+    }
+
+    /**
+     * Records the active pack's combined {@code required_pack_hash} (from {@code MMET}) so
+     * {@link #serverDataDigestHex()} distinguishes packs with distinct required content even when
+     * they carry no {@code data/} files.
+     */
+    public void setRequiredPackHash(long requiredPackHash) {
+        this.requiredPackHash = requiredPackHash;
+    }
+
+    /** Returns the active pack's recorded {@code required_pack_hash}. */
+    public long requiredPackHash() {
+        return this.requiredPackHash;
+    }
+
+    /**
+     * Returns a deterministic 32-character lowercase hex digest (128-bit BLAKE3 prefix) over
+     * {@code mcVersion}, {@link #requiredPackHash()}, and all active {@code data/} entries
+     * (including synthesized server data), or 32 zeros when empty with zero
+     * {@code required_pack_hash}. Client-only {@code assets/} entries are excluded so retained
+     * client-only packs and cross-platform {@code .bmod} binaries still match the server.
+     */
+    public String serverDataDigestHex() {
+        IndexSnapshot idx = ensureIndex();
+        long reqHash = this.requiredPackHash;
+        CachedDigest cached = idx.cachedServerDataDigest;
+        if (cached != null && cached.reqHash() == reqHash) {
+            return cached.hex();
+        }
+        String[] namespaces = idx.serverPaths.keySet().toArray(new String[0]);
+        Arrays.sort(namespaces);
+        Blake3.Hasher hasher = new Blake3.Hasher();
+        byte[] num = new byte[8];
+        Xxh64.putLe32(num, 0, mcVersion);
+        hasher.update(num, 0, 4);
+        HostCoreRuntime.putLe64(num, 0, reqHash);
+        hasher.update(num, 0, 8);
+        int entryCount = 0;
+        Slot[] snap = idx.slots;
+        for (String ns : namespaces) {
+            String[] rels = idx.serverPaths.get(ns);
+            if (rels == null || rels.length == 0) {
+                continue;
+            }
+            byte[] nsBytes = ns.getBytes(StandardCharsets.UTF_8);
+            String dirPrefix = PFX_DATA + ns + "/";
+            for (String rel : rels) {
+                byte[] data = idx.synthesizedServerData.get(dirPrefix + rel);
+                if (data == null) {
+                    data = lookupCanonicalAcrossSlots(snap, dirPrefix, null, rel);
+                }
+                if (data == null) {
+                    continue;
+                }
+                byte[] relBytes = rel.getBytes(StandardCharsets.UTF_8);
+                Xxh64.putLe32(num, 0, nsBytes.length);
+                hasher.update(num, 0, 4);
+                hasher.update(nsBytes, 0, nsBytes.length);
+                Xxh64.putLe32(num, 0, relBytes.length);
+                hasher.update(num, 0, 4);
+                hasher.update(relBytes, 0, relBytes.length);
+                Xxh64.putLe32(num, 0, data.length);
+                hasher.update(num, 0, 4);
+                if (data.length > 0) {
+                    hasher.update(data, 0, data.length);
+                }
+                entryCount++;
+            }
+        }
+        final String hex;
+        if (entryCount == 0 && reqHash == 0L) {
+            hex = "00000000000000000000000000000000";
+        } else {
+            byte[] digest = hasher.digest();
+            char[] chars = new char[32];
+            for (int i = 0; i < 16; i++) {
+                int b = digest[i] & 0xFF;
+                chars[i * 2] = HEX[b >>> 4];
+                chars[i * 2 + 1] = HEX[b & 0x0F];
+            }
+            hex = new String(chars);
+        }
+        idx.cachedServerDataDigest = new CachedDigest(reqHash, hex);
+        return hex;
     }
 
     private void installSlot(int slot, Slot mounted) {
@@ -13372,8 +13459,11 @@ public final class VirtualPackV2 {
         }
     }
 
+    private record CachedDigest(long reqHash, String hex) {}
+
     private static final class IndexSnapshot {
         final PublishedSlots published;
+        volatile CachedDigest cachedServerDataDigest;
         final Slot[] slots;
         final Set<String> clientNamespaces;
         final Set<String> serverNamespaces;

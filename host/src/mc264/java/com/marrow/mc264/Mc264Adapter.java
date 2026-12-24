@@ -17,6 +17,7 @@ import com.marrow.hostcore.ItemDef88;
 import com.marrow.hostcore.McntDefs;
 import com.marrow.hostcore.Msh2ShapeReader;
 import com.marrow.hostcore.OffHeapRegion;
+import com.marrow.hostcore.PackSyncCodec;
 import com.marrow.hostcore.PlayerInvSync;
 import com.marrow.hostcore.PortMirrorContainer;
 import com.marrow.hostcore.RenderFrameSync;
@@ -588,6 +589,12 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private final ChunkIngestQueue chunkIngestQueue = new ChunkIngestQueue();
     // Lock-free fast-path guard: stays false until a chunk event is actually enqueued.
     private volatile boolean chunkIngestTouched;
+    // Tracks server-side isTerrainIngestActive() to backfill loaded chunks on false -> true.
+    private boolean serverTerrainIngestWasActive;
+    // Reusable column-major scratch buffer for HF_GBUFFER_PROJ in onWorldPost (render thread only).
+    private final float[] worldProjScratch = new float[16];
+    private static final java.util.function.Predicate<BlockState> VANILLA_WORLDLY_CONTAINER_STATE =
+        s -> isVanillaWorldlyContainerHolder(s.getBlock());
     private long lastSyncedAccelMask = Long.MIN_VALUE;
     private long lastDispatchedMeshEpoch;
     private long lastDispatchedVisEpoch;
@@ -2400,6 +2407,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         this.activeRemoteServerKey = key;
         this.activeRemoteServerDir = dir;
         this.remoteSaveTickCounter = 0;
+        runtime.publishSessionState(false, true);
         worldIdentity.republish(runtime);
         runtime.onWorldLoad(dir);
         this.clientEntityExtras.resetLocal();
@@ -3357,12 +3365,38 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             return;
         }
         Map<BlockPos, BlockEntity> bes = chunk.getBlockEntities();
-        if (bes.isEmpty()) {
+        if (!bes.isEmpty()) {
+            for (BlockEntity be : bes.values()) {
+                if (be instanceof Container && !be.isRemoved()) {
+                    markContainerPortDirty(dim, be.getBlockPos(), be.getBlockState());
+                }
+            }
+        }
+        // Vanilla WorldlyContainerHolder blocks without a BlockEntity (such as ComposterBlock)
+        // are absent from getBlockEntities(); check each section palette before scanning.
+        LevelChunkSection[] sections = chunk.getSections();
+        if (sections == null) {
             return;
         }
-        for (BlockEntity be : bes.values()) {
-            if (be instanceof Container && !be.isRemoved()) {
-                markContainerPortDirty(dim, be.getBlockPos(), be.getBlockState());
+        ChunkPos cp = chunk.getPos();
+        int baseX = cp.x() << 4;
+        int baseZ = cp.z() << 4;
+        int minSecY = chunk.getMinSectionY();
+        for (int si = 0; si < sections.length; si++) {
+            LevelChunkSection section = sections[si];
+            if (section == null || section.hasOnlyAir() || !section.maybeHas(VANILLA_WORLDLY_CONTAINER_STATE)) {
+                continue;
+            }
+            int baseY = (minSecY + si) << 4;
+            for (int ly = 0; ly < 16; ly++) {
+                for (int lz = 0; lz < 16; lz++) {
+                    for (int lx = 0; lx < 16; lx++) {
+                        BlockState st = section.getBlockState(lx, ly, lz);
+                        if (isVanillaWorldlyContainerHolder(st.getBlock())) {
+                            markDirtyChecked(dim, WorldEventGate.packBlockPos(baseX + lx, baseY + ly, baseZ + lz));
+                        }
+                    }
+                }
             }
         }
     }
@@ -5564,6 +5598,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         boolean remoteOnly = mc.level != null && !mc.isLocalServer() && !mc.hasSingleplayerServer() && ad.server == null;
         if (ad.runtime.isInitialized()) {
             ad.runtime.publishHostServiceCapsMask(HostCoreRuntime.computeHostServiceCapsMask(false, !remoteOnly));
+            ad.syncClientSessionState(mc, mc.level != null);
             if (remoteOnly) {
                 ad.syncRemoteServerWorldDir(mc);
             } else if (ad.activeRemoteServerDir != null) {
@@ -6636,6 +6671,30 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.runtime.inputNormalizer().setKeyModsMask(0);
         }
         ad.leaveRemoteServer();
+        if (ad.runtime.isInitialized()) {
+            ad.runtime.publishSessionState(false, false);
+        }
+    }
+
+    private void syncClientSessionState(Minecraft mc, boolean hasLevel) {
+        if (!runtime.isInitialized() || runtime.isShutdown() || runtime.isDedicatedServer()) {
+            return;
+        }
+        if (mc == null || !hasLevel) {
+            runtime.publishSessionState(false, false);
+            return;
+        }
+        boolean isLocal = mc.isLocalServer();
+        boolean hasSp = mc.hasSingleplayerServer();
+        MinecraftServer srv = this.server;
+        if (!isLocal && !hasSp && srv == null) {
+            runtime.publishSessionState(false, true);
+            return;
+        }
+        boolean localSp = isLocal && hasSp
+            && srv != null && !srv.isDedicatedServer() && !srv.isPublished()
+            && !serverStopping && !serverStopped;
+        runtime.publishSessionState(localSp, false);
     }
 
     public static void onClientClose(Minecraft mc) {
@@ -6658,6 +6717,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.textInputScreen = null;
         ad.chunkIngestQueue.reset();
         ad.chunkIngestTouched = false;
+        ad.serverTerrainIngestWasActive = false;
         ad.lastWarnedMirrorBudgetEvents = 0L;
         ad.lastClientLevel = null;
         ad.clientSenses.clear();
@@ -7008,6 +7068,11 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             if (wantInst || wantPost) {
                 RenderFrameSync rfs = ad.runtime.renderFrameSync();
                 ad.worldBridge.syncCamera(mc, rfs);
+                if (projection != null) {
+                    // Column-major 26.4.1 Renderpearl reverse-Z projection (w > 0 in front of camera).
+                    projection.get(ad.worldProjScratch);
+                    rfs.setProjection(ad.worldProjScratch);
+                }
                 if (wantInst) {
                     ad.runtime.flushRenderToHostFrame();
                     // Snapshot the camera that rt_lights_pack subtracts before syncClientOutputs can override it.
@@ -7365,6 +7430,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.serverLevelLoading = true;
         ad.chunkIngestQueue.reset();
         ad.chunkIngestTouched = false;
+        ad.serverTerrainIngestWasActive = false;
         ad.lastWarnedMirrorBudgetEvents = 0L;
         ad.resetDynamicRegistryIdsLocal();
         ad.runtime.onBeforeWorldLoad();
@@ -7421,6 +7487,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.serverSignSync.requestFullScanAfterWorldLoad();
         ad.serverWorldLoaded = true;
         if (ad.runtime.isInitialized()) {
+            if (ad.runtime.isDedicatedServer()) {
+                ad.runtime.publishSessionState(false, false);
+            }
             ad.syncServerWorldInfo(srv);
         }
         if (ad.runtime.isInitialized()) {
@@ -8312,6 +8381,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ClientLevel prev = ad.lastClientLevel;
         ad.lastClientLevel = newLevel;
         if (newLevel != prev) {
+            ad.syncClientSessionState(mc, newLevel != null);
             if (newLevel == null) {
                 ad.drawerCursorOwned = false;
             } else {
@@ -8551,12 +8621,46 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
     }
 
-    private void drainServerChunkIngest(MinecraftServer srv) {
-        if (srv == null || (!chunkIngestTouched && !runtime.isTerrainIngestActive())) {
+    private void enqueueServerChunkForIngest(int dim, LevelChunk chunk) {
+        if (chunk == null || chunk.isEmpty()) {
             return;
         }
-        if (!runtime.isTerrainIngestActive()) {
-            if (!runtime.isInitialized()) {
+        ChunkPos pos = chunk.getPos();
+        chunkIngestTouched = true;
+        if (!chunkIngestQueue.enqueueColumnLoad(
+            dim, pos.x(), pos.z(), chunk.getMinSectionY(), chunk.getMaxSectionY()
+        )) {
+            warnIfChunkQueueOverflowed();
+        }
+    }
+
+    private void scanLoadedServerChunksForIngest(MinecraftServer srv) {
+        for (PortMirrorContainer.SyncTracker.ChunkKey ck : portSync.snapshotLoadedChunks()) {
+            ServerLevel lvl = levelForDim(ck.dim());
+            if (lvl == null) {
+                continue;
+            }
+            enqueueServerChunkForIngest(ck.dim(), lvl.getChunkSource().getChunkNow(ck.cx(), ck.cz()));
+        }
+        for (ServerLevel lvl : srv.getAllLevels()) {
+            if (lvl == null) {
+                continue;
+            }
+            int dim = dimensionId(lvl);
+            ServerChunkCache source = lvl.getChunkSource();
+            source.chunkMap.forEachReadyToSendChunk(chunk -> enqueueServerChunkForIngest(dim, chunk));
+            source.chunkMap.forEachBlockTickingChunk(chunk -> enqueueServerChunkForIngest(dim, chunk));
+        }
+    }
+
+    private void drainServerChunkIngest(MinecraftServer srv) {
+        if (srv == null) {
+            return;
+        }
+        boolean activeNow = runtime.isTerrainIngestActive();
+        if (!activeNow) {
+            serverTerrainIngestWasActive = false;
+            if (!chunkIngestTouched || !runtime.isInitialized()) {
                 return;
             }
             if (runtime.chunkIngestRingIfAllocated() == null) {
@@ -8566,6 +8670,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 drainChunkUnloadsOnly();
             }
             return;
+        }
+        if (!serverTerrainIngestWasActive && serverWorldLoaded) {
+            serverTerrainIngestWasActive = true;
+            scanLoadedServerChunksForIngest(srv);
         }
         if (chunkIngestQueue.isIdle() && chunkIngestQueue.deferredColumnCount() == 0) {
             return;
@@ -9359,6 +9467,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.runtime.publishHostServiceCapsMask(
                 HostCoreRuntime.computeHostServiceCapsMask(ad.runtime.isDedicatedServer(), true)
             );
+            if (ad.runtime.isDedicatedServer() || (srv != null && srv.isPublished())) {
+                ad.runtime.publishSessionState(false, false);
+            }
             if ((ad.runtime.activeCapsMask() & (HostAbi.CAP_WORLD_READ | HostAbi.CAP_WORLD_WRITE)) != 0L) {
                 ad.runtime.redstoneMirrorRing();
                 ad.runtime.redstoneActionRing();
@@ -9519,6 +9630,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.clearContainerPortsOnStop();
             ad.worldIdentity.clear(ad.runtime);
             ad.clearServerWorldMetaOnStop();
+            ad.serverTerrainIngestWasActive = false;
             ad.chunkIngestQueue.unloadAllTracked();
             ad.pendingHandshakes.clear();
             ad.transientToMcId.clear();
@@ -9541,6 +9653,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.clearDynamicRegistryIds();
             ad.damageTypeByHash = null;
             ad.server = null;
+            if (ad.runtime.isInitialized()) {
+                ad.runtime.publishSessionState(false, false);
+            }
             ad.runtime.resetNetC2sDrainSchedule();
         }
     }
@@ -9744,8 +9859,16 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         String channel = mp.type().id().toString();
         byte[] data = mp.data();
         ServerPlayer player = listener instanceof ServerGamePacketListenerImpl game ? game.player : null;
-        if (WorldIdentity.isReservedChannel(channel)) {
-            // S2C-only host channel; drop any C2S attempt without exposing it to mods.
+        if (WorldIdentity.isReservedChannel(channel) || PackSyncCodec.CHANNEL_CFG_SYNC.equals(channel)) {
+            // S2C-only host channels; drop any C2S attempt without exposing it to mods.
+            return true;
+        }
+        if (data.length > MarrowPayload.MAX_C2S_PAYLOAD_BYTES) {
+            ad.runtime.diagnostics().error(
+                "NET_C2S_TOO_LARGE",
+                "Rejected oversized inbound C2S payload channel='" + channel
+                    + "' len=" + data.length + " max=" + MarrowPayload.MAX_C2S_PAYLOAD_BYTES
+            );
             return true;
         }
         if (VersionPolicy.HANDSHAKE_CHANNEL.equals(channel)) {
@@ -9766,23 +9889,33 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
             return true;
         }
-        if (player != null && ad.pendingHandshakes.containsKey(player.getUUID())) {
+        if (PackSyncCodec.CHANNEL_PACK_SYNC.equals(channel)) {
+            // Allowed during CONFIGURATION (player == null) for the dedicated pack-sync handler;
+            // never forwarded to mods or PacketArena.
+            return true;
+        }
+        if (player == null) {
+            // Fail closed during CONFIGURATION: never forward unauthenticated C2S payloads with senderId = 0L.
+            ad.runtime.diagnostics().warn(
+                "NET_C2S_UNAUTH_DROP",
+                "Dropped unauthenticated C2S payload without player on channel='" + channel
+                    + "' len=" + data.length
+            );
+            return true;
+        }
+        if (ad.pendingHandshakes.containsKey(player.getUUID())) {
             // Drop C2S mod payloads until the client passes marrow:handshake.
             return true;
         }
-        if (data.length > MarrowPayload.MAX_C2S_PAYLOAD_BYTES) {
-            ad.runtime.diagnostics().error(
-                "NET_C2S_TOO_LARGE",
-                "Rejected oversized inbound C2S payload channel='" + channel
-                    + "' len=" + data.length + " max=" + MarrowPayload.MAX_C2S_PAYLOAD_BYTES
-            );
+        if (PackSyncCodec.CHANNEL_XRAY.equals(channel)) {
+            // Reserved host-only X-Ray channel; never forwarded to mods or PacketArena.
             return true;
         }
         if (BulkNetScheduler.CHANNEL.equals(channel)) {
             ad.bulkNet.onServerPayload(player, data);
             return true;
         }
-        long senderId = player != null ? Integer.toUnsignedLong(player.getId()) : 0L;
+        long senderId = Integer.toUnsignedLong(player.getId());
         if (!ad.runtime.decodeAndEnqueueRemotePayload(false, senderId, channel, data)) {
             ad.runtime.diagnostics().error(
                 "NET_C2S_RECV_DROP",
@@ -9872,7 +10005,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     }
 
     private boolean validateS2cSlice(String channel, byte[] payload, int off, int len) {
-        if (WorldIdentity.isReservedChannel(channel)) {
+        if (WorldIdentity.isReservedChannel(channel) || PackSyncCodec.isReservedChannel(channel)) {
             return false;
         }
         if (channel == null || channel.isEmpty() || payload == null
@@ -10013,7 +10146,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     }
 
     private boolean sendC2sWire(String channel, byte[] payload, int off, int len) {
-        if (WorldIdentity.isReservedChannel(channel)) {
+        if (WorldIdentity.isReservedChannel(channel) || PackSyncCodec.isReservedChannel(channel)) {
             return false;
         }
         if (channel == null || channel.isEmpty() || payload == null
@@ -10057,22 +10190,76 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
 
     /**
      * Appends {@link MarrowPayload} codecs for {@link McntDefs#DEFAULT_CHANNELS} (including
-     * {@code marrow:handshake}) to vanilla's custom-payload {@code StreamCodec} tables.
+     * {@code marrow:handshake}) to vanilla's custom-payload {@code StreamCodec} tables, enforcing
+     * {@link MarrowPayload#MAX_C2S_PAYLOAD_BYTES} (32,767 B) on serverbound tables and
+     * {@link MarrowPayload#MAX_PAYLOAD_BYTES} (1 MiB) on clientbound tables before allocation.
      */
     @SuppressWarnings({"rawtypes", "unchecked"})
     public static net.minecraft.network.codec.StreamCodec wrapPayloadCodec(
         net.minecraft.network.protocol.common.custom.CustomPacketPayload.FallbackProvider fallback,
         java.util.List types
     ) {
+        return wrapPayloadCodec(fallback, types, detectPayloadMaxBytes(fallback));
+    }
+
+    /**
+     * Appends {@link MarrowPayload} codecs capped at {@link MarrowPayload#MAX_C2S_PAYLOAD_BYTES}
+     * (32,767 B) to a serverbound custom-payload {@code StreamCodec} table.
+     */
+    @SuppressWarnings({"rawtypes", "unchecked"})
+    public static net.minecraft.network.codec.StreamCodec wrapServerboundPayloadCodec(
+        net.minecraft.network.protocol.common.custom.CustomPacketPayload.FallbackProvider fallback,
+        java.util.List types
+    ) {
+        return wrapPayloadCodec(fallback, types, MarrowPayload.MAX_C2S_PAYLOAD_BYTES);
+    }
+
+    /**
+     * Appends {@link MarrowPayload} codecs for {@link McntDefs#DEFAULT_CHANNELS} capped at
+     * {@code maxBytes} (enforced before allocating the inbound {@code byte[]}).
+     */
+    @SuppressWarnings({"rawtypes", "unchecked"})
+    public static net.minecraft.network.codec.StreamCodec wrapPayloadCodec(
+        net.minecraft.network.protocol.common.custom.CustomPacketPayload.FallbackProvider fallback,
+        java.util.List types,
+        int maxBytes
+    ) {
         java.util.ArrayList merged = new java.util.ArrayList(types);
         for (String ch : McntDefs.DEFAULT_CHANNELS) {
             net.minecraft.network.protocol.common.custom.CustomPacketPayload.Type<MarrowPayload> t =
                 MarrowPayload.typeFor(ch);
             merged.add(new net.minecraft.network.protocol.common.custom.CustomPacketPayload.TypeAndCodec<>(
-                t, MarrowPayload.codecFor(t)
+                t, MarrowPayload.codecFor(t, maxBytes)
             ));
         }
         return net.minecraft.network.protocol.common.custom.CustomPacketPayload.codec(fallback, merged);
+    }
+
+    @SuppressWarnings({"rawtypes", "unchecked"})
+    private static int detectPayloadMaxBytes(
+        net.minecraft.network.protocol.common.custom.CustomPacketPayload.FallbackProvider fallback
+    ) {
+        if (fallback == null) {
+            return MarrowPayload.MAX_C2S_PAYLOAD_BYTES;
+        }
+        // ServerboundCustomPayloadPacket passes DiscardedPayload.codec(id, 32_767) while
+        // ClientboundCustomPayloadPacket passes DiscardedPayload.codec(id, 1_048_576).
+        // Probe once at <clinit> with 32,768 readable bytes so C2S fails closed before allocation.
+        io.netty.buffer.ByteBuf raw = io.netty.buffer.Unpooled.wrappedBuffer(
+            new byte[MarrowPayload.MAX_C2S_PAYLOAD_BYTES + 1]
+        );
+        try {
+            net.minecraft.network.codec.StreamCodec probe = fallback.create(Identifier.parse("marrow:probe"));
+            if (probe == null) {
+                return MarrowPayload.MAX_C2S_PAYLOAD_BYTES;
+            }
+            probe.decode(new net.minecraft.network.FriendlyByteBuf(raw));
+            return MarrowPayload.MAX_PAYLOAD_BYTES;
+        } catch (IllegalArgumentException e) {
+            return MarrowPayload.MAX_C2S_PAYLOAD_BYTES;
+        } finally {
+            raw.release();
+        }
     }
 
     public static boolean onClientCustomPayload(
@@ -10087,6 +10274,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         byte[] data = mp.data();
         if (WorldIdentity.isReservedChannel(channel)) {
             return Mc264WorldIdentityClient.onClientWorldIdPayload(ad, listener, data);
+        }
+        if (PackSyncCodec.isReservedChannel(channel)) {
+            // Reserved host-only channels; never forwarded to mods or PacketArena.
+            return true;
         }
         if (VersionPolicy.HANDSHAKE_CHANNEL.equals(channel)) {
             VersionPolicy.Handshake srvHs = VersionPolicy.decodeHandshake(data);

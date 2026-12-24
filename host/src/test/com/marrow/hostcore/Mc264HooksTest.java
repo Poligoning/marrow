@@ -55,7 +55,7 @@ public final class Mc264HooksTest {
         bb.putInt(12, VersionPolicy.BMOD_ABI_VERSION);
         bb.putInt(16, 3);
         bb.putInt(20, VersionPolicy.NET_ABI_VERSION);
-        bb.putLong(24, 0x8609CD4896C848AFL);
+        bb.putLong(24, VersionPolicy.SDK_SCHEMA_HASH);
         bb.putLong(32, 0xCAFEBABE12345678L);
         bb.putInt(40, 5141);
         bb.putInt(44, ver.length);

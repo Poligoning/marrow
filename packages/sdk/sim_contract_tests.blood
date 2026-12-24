@@ -425,3 +425,176 @@ test "ports keep their contents through random registration and transfers" (seed
         step += 1u32
     }
 }
+
+test "set_player_slot and set_carried reject META_ID_INVALID on prev and incoming stacks" {
+    let s = sim_new()
+    defer sim_close(move s)
+    let _ = sim_add_player(s, 1u32, 0i32, Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 })
+    let iron: resource.ResourceKey = resource.key_from_bits(0xD2E6_3AF1_F35C_62B1u64)
+    let valid: StackHandle = StackHandle { key: iron, amount: 4i64, aux_val: 7u64 }
+    let bad_meta: StackHandle = StackHandle { key: iron, amount: 1i64, aux_val: 0xFFFF_FFFFu64 }
+    let bad_meta_hi: StackHandle = StackHandle { key: iron, amount: 2i64, aux_val: 0x0001_0000_FFFF_FFFFu64 }
+    let empty_with_bad_aux: StackHandle = StackHandle { key: iron, amount: 0i64, aux_val: 0xFFFF_FFFFu64 }
+
+    provide { SimHost(s) } {
+        // Incoming META_ID_INVALID is rejected and leaves existing valid contents untouched.
+        assert WorldWrite.set_player_slot(1u32, 0u16, valid)
+        assert !WorldWrite.set_player_slot(1u32, 0u16, bad_meta)
+        assert !WorldWrite.set_player_slot(1u32, 0u16, bad_meta_hi)
+        assert WorldRead.player_slot_get(1u32, 0u16) == valid
+
+        assert WorldWrite.set_carried(1u32, valid)
+        assert !WorldWrite.set_carried(1u32, bad_meta)
+        assert !WorldWrite.set_carried(1u32, bad_meta_hi)
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        assert st.players[0u64].cursor == valid
+    })
+    provide { SimHost(s) } {
+        // Clearing with an empty handle succeeds and normalizes aux_val to 0.
+        assert WorldWrite.set_player_slot(1u32, 0u16, empty_with_bad_aux)
+        assert WorldRead.player_slot_get(1u32, 0u16) == stack_handle_empty()
+        assert WorldWrite.set_carried(1u32, empty_with_bad_aux)
+    }
+
+    // Seed opaque META_ID_INVALID stacks directly as if mirrored from the JVM host.
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        assert st.players[0u64].cursor == stack_handle_empty()
+        st.players[0u64].inv[3u64] = bad_meta
+        st.players[0u64].cursor = bad_meta
+    })
+
+    provide { SimHost(s) } {
+        // Neither overwriting nor clearing an existing META_ID_INVALID slot/carried is permitted.
+        assert !WorldWrite.set_player_slot(1u32, 3u16, valid)
+        assert !WorldWrite.set_player_slot(1u32, 3u16, stack_handle_empty())
+        assert !WorldWrite.set_carried(1u32, valid)
+        assert !WorldWrite.set_carried(1u32, stack_handle_empty())
+        // Unrelated slots remain writable.
+        assert WorldWrite.set_player_slot(1u32, 4u16, valid)
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        assert st.players[0u64].inv[3u64] == bad_meta
+        assert st.players[0u64].cursor == bad_meta
+        assert st.players[0u64].inv[4u64] == valid
+    })
+}
+
+test "set_player_slot and set_carried enforce explicitly known max_stack from player_item_details" {
+    let s = sim_new()
+    defer sim_close(move s)
+    let _ = sim_add_player(s, 1u32, 0i32, Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 })
+    let pearl: resource.ResourceKey = resource.key_from_bits(0x1111_2222_3333_4444u64)
+    let pick: resource.ResourceKey = resource.key_from_bits(0x5555_6666_7777_8888u64)
+    let cobble: resource.ResourceKey = resource.key_from_bits(0x9999_AAAA_BBBB_CCCCu64)
+
+    provide { SimHost(s) } {
+        // Without explicit details, writes are not rejected by a guessed cap.
+        assert WorldWrite.set_player_slot(1u32, 0u16, StackHandle { key: pearl, amount: 10i64, aux_val: 0u64 })
+        assert WorldWrite.set_player_slot(1u32, 1u16, StackHandle { key: pick, amount: 1i64, aux_val: 0u64 })
+    }
+    let pearl_d: SimItemDetails = sim_item_details_new(16u32, 0u32, 0u32, 0u64, 0u32, "Ender Pearl", "", [], [], "", "", [])
+    let pick_d: SimItemDetails = sim_item_details_new(1u32, 0u32, 1561u32, 0u64, 0u32, "Diamond Pickaxe", "", [], [], "", "", [])
+    sim_set_player_item_details(s, 1u32, 0u16, move pearl_d)
+    sim_set_player_item_details(s, 1u32, 1u16, move pick_d)
+
+    provide { SimHost(s) } {
+        assert !WorldWrite.set_player_slot(1u32, 0u16, StackHandle { key: pearl, amount: 17i64, aux_val: 0u64 })
+        assert !WorldWrite.set_player_slot(1u32, 5u16, StackHandle { key: pearl, amount: 17i64, aux_val: 0u64 })
+        assert !WorldWrite.set_carried(1u32, StackHandle { key: pearl, amount: 17i64, aux_val: 0u64 })
+        assert WorldWrite.set_player_slot(1u32, 0u16, StackHandle { key: pearl, amount: 16i64, aux_val: 0u64 })
+        assert WorldWrite.set_carried(1u32, StackHandle { key: pearl, amount: 16i64, aux_val: 0u64 })
+
+        assert !WorldWrite.set_player_slot(1u32, 1u16, StackHandle { key: pick, amount: 2i64, aux_val: 0u64 })
+        assert !WorldWrite.set_carried(1u32, StackHandle { key: pick, amount: 2i64, aux_val: 0u64 })
+
+        // A stateful stack with a different meta_id is not falsely capped by the plain stack's details.
+        assert WorldWrite.set_player_slot(1u32, 6u16, StackHandle { key: pearl, amount: 32i64, aux_val: 9u64 })
+        // Replacing a slot with a different item is not capped by the previous item's details.
+        assert WorldWrite.set_player_slot(1u32, 1u16, StackHandle { key: cobble, amount: 64i64, aux_val: 0u64 })
+    }
+}
+
+test "SimFaultConfig fails next, skipped, and every matching write without mutating state" {
+    let s = sim_new()
+    defer sim_close(move s)
+    let _ = sim_add_player(s, 1u32, 0i32, Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 })
+    let iron: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, 5u32, 0u32)
+    let sh1: StackHandle = StackHandle { key: iron, amount: 3i64, aux_val: 0u64 }
+    let sh2: StackHandle = StackHandle { key: iron, amount: 9i64, aux_val: 0u64 }
+    let here: Vec3d = Vec3d { x: 0.5f64, y: 64.0f64, z: 0.5f64 }
+    let payload: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+    let meta_id: u32 = 0x8000_0001u32
+
+    assert !SimFaultConfig.is_active(sim_faults(s))
+
+    // fail_after(skip=1, count=2) on set_player_slot lets call 1 pass, fails calls 2 and 3, then disarms.
+    // Invalid calls (bad player / invalid meta) do not consume the fault budget.
+    sim_set_faults(s, SimFaultConfig.fail_after(SIM_FAULT_SET_PLAYER_SLOT | 0x80u8, 1u16, 2u16))
+    assert sim_faults(s).mask == SIM_FAULT_SET_PLAYER_SLOT
+    provide { SimHost(s) } {
+        assert !WorldWrite.set_player_slot(99u32, 0u16, sh1)
+        assert !WorldWrite.set_player_slot(1u32, 0u16, StackHandle { key: iron, amount: 1i64, aux_val: 0xFFFF_FFFFu64 })
+        assert WorldWrite.set_player_slot(1u32, 0u16, sh1)
+        assert !WorldWrite.set_player_slot(1u32, 0u16, sh2)
+        assert !WorldWrite.set_player_slot(1u32, 0u16, sh2)
+        assert WorldRead.player_slot_get(1u32, 0u16) == sh1
+        assert WorldWrite.set_player_slot(1u32, 0u16, sh2)
+        assert WorldRead.player_slot_get(1u32, 0u16) == sh2
+    }
+    assert !SimFaultConfig.is_active(sim_faults(s))
+
+    // set_carried can fail independently while set_player_slot succeeds.
+    sim_set_faults(s, SimFaultConfig.fail_next(SIM_FAULT_SET_CARRIED, 1u16))
+    provide { SimHost(s) } {
+        assert WorldWrite.set_player_slot(1u32, 1u16, sh1)
+        assert !WorldWrite.set_carried(1u32, sh1)
+        assert WorldWrite.set_carried(1u32, sh2)
+    }
+
+    // drop_item returns ENTITY_NULL and records no dropped item when faulted.
+    sim_set_faults(s, SimFaultConfig.fail_always(SIM_FAULT_DROP_ITEM))
+    provide { SimHost(s) } {
+        assert ai.EntityId.is_null(WorldWrite.drop_item(0i32, here, resource.stack_new(iron, 2i64)))
+        assert ai.EntityId.is_null(WorldWrite.drop_item(0i32, here, resource.stack_new(iron, 2i64)))
+    }
+    assert dropped_count(s) == 0u64
+    assert sim_faults(s).count == SIM_FAULT_COUNT_ALL
+    sim_clear_faults(s)
+    provide { SimHost(s) } {
+        assert !ai.EntityId.is_null(WorldWrite.drop_item(0i32, here, resource.stack_new(iron, 2i64)))
+    }
+    assert dropped_count(s) == 1u64
+
+    // component_intern fails cleanly without recording the payload.
+    sim_set_faults(s, SimFaultConfig.fail_next(SIM_FAULT_COMPONENT_INTERN, 1u16))
+    provide { SimHost(s) } {
+        assert !WorldWrite.component_intern(meta_id, payload)
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        assert !st.interned_components.contains(meta_id)
+        assert st.interned_component_bytes == 0u64
+    })
+    provide { SimHost(s) } {
+        assert WorldWrite.component_intern(meta_id, payload)
+    }
+
+    // save_blob fails cleanly without overwriting blobs or setting save_dirty.
+    sim_set_faults(s, SimFaultConfig.fail_always(SIM_FAULT_SAVE_BLOB))
+    provide { SimHost(s) } {
+        assert !Save.save_blob(42u64, payload)
+        assert !Save.save_blob(42u64, payload)
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        assert !st.save_blobs.contains(42u64)
+        assert !st.save_dirty
+    })
+    sim_clear_faults(s)
+    provide { SimHost(s) } {
+        assert Save.save_blob(42u64, payload)
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        assert st.save_blobs.contains(42u64)
+        assert st.save_dirty
+    })
+}

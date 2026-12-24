@@ -169,9 +169,16 @@ pub fn mirror_slot_new(item_key: u64, amount: i32, max_stack: i32, meta_hash: u6
     }
 }
 
-/// Returns `true` when `a` and `b` are both non-empty and match on `item_key` and `meta_hash`.
+/// Returns `true` when `a` and `b` are both non-empty, neither carries the opaque
+/// `META_ID_INVALID` (`0xFFFF_FFFF`) sentinel in `meta_hash`, and both match on `item_key` and `meta_hash`.
 pub fn mirror_slot_can_stack(a: MirrorSlot, b: MirrorSlot) -> bool {
-    !mirror_slot_is_empty(a) && !mirror_slot_is_empty(b) && a.item_key == b.item_key && a.meta_hash == b.meta_hash
+    let invalid: u64 = META_ID_INVALID.to_u64()
+    !mirror_slot_is_empty(a)
+        && !mirror_slot_is_empty(b)
+        && a.item_key == b.item_key
+        && a.meta_hash == b.meta_hash
+        && a.meta_hash != invalid
+        && b.meta_hash != invalid
 }
 
 /// Returns a zero-initialized `InvDelta` suitable for pre-filling caller output buffers.

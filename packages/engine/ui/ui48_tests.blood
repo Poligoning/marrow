@@ -1471,7 +1471,8 @@ test "double_click detector window distance same_slot and slot_ex gather" {
     let nt2: SlotExEvent = slot_ex(mut ctx, "s0", marrow.item_view_clone(st), r0, marrow.SLOT_FLAG_DARK)
     assert !nt2.double_clicked && !ctx.double_clicked
 
-    // Same slot within 250 ms and 4 px fires double_clicked + PickupAllMatching.
+    // Same slot within 250 ms and 4 px fires double_clicked + PickupAllMatching once empty
+    // (click 1 picks up the stack; click 2 lands on the now-empty slot to gather).
     begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 48.0f32, 48.0f32, true, true, 0.0f32)
     set_frame_time_ms(mut ctx, 2000u64)
     let e1: SlotExEvent = slot_ex(mut ctx, "s0", marrow.item_view_clone(st), r0, marrow.SLOT_FLAG_DARK)
@@ -1479,11 +1480,11 @@ test "double_click detector window distance same_slot and slot_ex gather" {
 
     begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 52.0f32, 48.0f32, true, true, 0.0f32)
     set_frame_time_ms(mut ctx, 2250u64)
-    let e2: SlotExEvent = slot_ex(mut ctx, "s0", marrow.item_view_clone(st), r0, marrow.SLOT_FLAG_DARK)
+    let e2: SlotExEvent = slot_ex(mut ctx, "s0", marrow.item_view_empty(), r0, marrow.SLOT_FLAG_DARK)
     assert e2.double_clicked && e2.action == marrow.SlotAction.PickupAllMatching
     assert ctx.double_clicked && ctx.mouse_double_clicked
     // Overlapping slot on the same frame must not also consume the double-click.
-    let e2_dup: SlotExEvent = slot_ex(mut ctx, "s0_overlap", marrow.item_view_clone(st), r0, marrow.SLOT_FLAG_DARK)
+    let e2_dup: SlotExEvent = slot_ex(mut ctx, "s0_overlap", marrow.item_view_empty(), r0, marrow.SLOT_FLAG_DARK)
     assert !e2_dup.double_clicked
 
     // Third click starts a fresh single-click pair (no duplicate gather).
@@ -1531,9 +1532,67 @@ test "double_click detector window distance same_slot and slot_ex gather" {
     begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 48.0f32, 48.0f32, false, false, 0.0f32)
     set_double_click(mut ctx, true)
     let flags: u8 = marrow.SLOT_FLAG_NO_FRAME | marrow.SLOT_FLAG_NO_HOVER_PUBLISH
-    let enf: SlotExEvent = slot_ex(mut ctx, "s_nf", marrow.item_view_clone(st), r0, flags)
+    let enf: SlotExEvent = slot_ex(mut ctx, "s_nf", marrow.item_view_empty(), r0, flags)
     assert enf.double_clicked && enf.action == marrow.SlotAction.PickupAllMatching
     assert hovered_ingredient(ctx) is .None
+
+    // Occupied NO_FRAME | NO_HOVER_PUBLISH still suppresses hover publish and emits PickupAll.
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 48.0f32, 48.0f32, false, false, 0.0f32)
+    set_double_click(mut ctx, true)
+    let enf_occ: SlotExEvent = slot_ex(mut ctx, "s_nf", marrow.item_view_clone(st), r0, flags)
+    assert enf_occ.double_clicked && enf_occ.action == marrow.SlotAction.PickupAll
+    assert hovered_ingredient(ctx) is .None
+}
+
+test "slot_ex second click within 250 ms on occupied slot emits PickupAll" {
+    let ctx: UiContext = UiContext.new()
+    let r0: marrow.Rect = marrow.rect(40.0f32, 40.0f32, 18.0f32, 18.0f32)
+    let st: marrow.ItemView = u48_make_item("minecraft:iron_ingot", 0x1111u64, 16u32)
+
+    // Place onto empty slot, then pick back up within 250 ms (now occupied).
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 48.0f32, 48.0f32, true, true, 0.0f32)
+    set_frame_time_ms(mut ctx, 4000u64)
+    let p1: SlotExEvent = slot_ex(mut ctx, "s0", marrow.item_view_empty(), r0, marrow.SLOT_FLAG_DARK)
+    assert p1.clicked && !p1.double_clicked && p1.action == marrow.SlotAction.PickupAll
+
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 49.0f32, 48.0f32, true, true, 0.0f32)
+    set_frame_time_ms(mut ctx, 4150u64)
+    let p2: SlotExEvent = slot_ex(mut ctx, "s0", marrow.item_view_clone(st), r0, marrow.SLOT_FLAG_DARK)
+    assert p2.clicked && p2.double_clicked
+    assert p2.action == marrow.SlotAction.PickupAll
+    assert p2.action != marrow.SlotAction.PickupAllMatching
+
+    // Merge/swap on occupied slot, then click again at exact 250 ms boundary while still occupied.
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 48.0f32, 48.0f32, true, true, 0.0f32)
+    set_frame_time_ms(mut ctx, 5000u64)
+    let m1: SlotExEvent = slot_ex(mut ctx, "s0", marrow.item_view_clone(st), r0, marrow.SLOT_FLAG_DARK)
+    assert m1.clicked && !m1.double_clicked && m1.action == marrow.SlotAction.PickupAll
+
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 48.0f32, 48.0f32, true, true, 0.0f32)
+    set_frame_time_ms(mut ctx, 5250u64)
+    let m2: SlotExEvent = slot_ex(mut ctx, "s0", marrow.item_view_clone(st), r0, marrow.SLOT_FLAG_DARK)
+    assert m2.clicked && m2.double_clicked && m2.action == marrow.SlotAction.PickupAll
+
+    // Key-only and count_i64-only ItemViews also count as occupied (e.g. large storage grids).
+    let key_only: marrow.ItemView = marrow.item_view_empty()
+    key_only.key = 0x2222u64
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 48.0f32, 48.0f32, true, true, 0.0f32)
+    set_frame_time_ms(mut ctx, 6000u64)
+    let _k1: SlotExEvent = slot_ex(mut ctx, "s0", marrow.item_view_clone(key_only), r0, marrow.SLOT_FLAG_DARK)
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 48.0f32, 48.0f32, true, true, 0.0f32)
+    set_frame_time_ms(mut ctx, 6100u64)
+    let k2: SlotExEvent = slot_ex(mut ctx, "s0", marrow.item_view_clone(key_only), r0, marrow.SLOT_FLAG_DARK)
+    assert k2.double_clicked && k2.action == marrow.SlotAction.PickupAll
+
+    let big_only: marrow.ItemView = marrow.item_view_empty()
+    big_only.count_i64 = 1000i64
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 48.0f32, 48.0f32, true, true, 0.0f32)
+    set_frame_time_ms(mut ctx, 7000u64)
+    let _b1: SlotExEvent = slot_ex(mut ctx, "s0", marrow.item_view_clone(big_only), r0, marrow.SLOT_FLAG_DARK)
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 48.0f32, 48.0f32, true, true, 0.0f32)
+    set_frame_time_ms(mut ctx, 7100u64)
+    let b2: SlotExEvent = slot_ex(mut ctx, "s0", marrow.item_view_clone(big_only), r0, marrow.SLOT_FLAG_DARK)
+    assert b2.double_clicked && b2.action == marrow.SlotAction.PickupAll
 }
 
 test "tooltip draws strictly after base popover drag and ItemIconAtlas slots" {
@@ -1988,4 +2047,86 @@ test "text field highlight and push_history preserve custom limits draft and und
     }
     assert ctx.text_fields.entries[fh_idx].controller.max_chars == input.TEXT_EDIT_DEFAULT_MAX_CHARS
     assert ctx.text_fields.entries[fhist_idx].controller.max_chars == input.TEXT_EDIT_DEFAULT_MAX_CHARS
+}
+
+priv fn u48_text_field_glyph_ys(
+    gui_scale: f32,
+    logical: bool,
+    r: marrow.Rect,
+    text: str,
+    placeholder: str,
+) -> (f32, f32, u64) {
+    let ctx: UiContext = UiContext.new()
+    if text.len() > 0u64 {
+        text_field_set_text(mut ctx, "tf_center", text)
+    }
+    if logical {
+        begin_frame_logical(mut ctx, 640i32, 360i32, gui_scale, 0.0f32, 0.0f32, false, false, 0.0f32)
+    } else {
+        begin_frame(mut ctx, 640i32, 360i32, gui_scale, 0.0f32, 0.0f32, false, false, 0.0f32)
+    }
+    let _ = draw_text_field(mut ctx, "tf_center", r, placeholder, 64u32)
+    assemble_layers(mut ctx)
+    let raw: [u8] = ctx.inst_bytes.view_of()
+    let count: u64 = ctx.inst_count.to_u64()
+    let found: u64 = 0u64
+    let shadow_y: f32 = -1.0f32
+    let fg_y: f32 = -1.0f32
+    let i: u64 = 0u64
+    while i < count {
+        let base: u64 = i * UI_INSTANCE_BYTES
+        if (raw[base + 31u64] & FLAG_GLYPH) != 0u8 {
+            let gy: f32 = wire.get_f32_le(raw, base + 4u64)
+            if found == 0u64 {
+                shadow_y = gy
+            } else if found == 1u64 {
+                fg_y = gy
+            }
+            found += 1u64
+        }
+        i += 1u64
+    }
+    (fg_y, shadow_y, found)
+}
+
+test "draw_text_field centers 7 px glyph plus 1 px shadow on even heights at scale 1 and 2" {
+    // scale = 1 (s = 1): h = 12 has inner rows [y+1, y+11); 8 px glyph+shadow sits at [y+2, y+10)
+    // leaving 1 px above and 1 px below. h = 16 leaves 3 px above and 3 px below at [y+4, y+12).
+    let (fg12_s1, sh12_s1, n12_s1): (f32, f32, u64) =
+        u48_text_field_glyph_ys(1.0f32, false, marrow.rect(10.0f32, 20.0f32, 80.0f32, 12.0f32), "A", "")
+    assert n12_s1 == 2u64 && fg12_s1 == 22.0f32 && sh12_s1 == 23.0f32
+    assert (fg12_s1 - 21.0f32) == (31.0f32 - (fg12_s1 + FONT_LINE_H))
+
+    let (fg16_s1, sh16_s1, n16_s1): (f32, f32, u64) =
+        u48_text_field_glyph_ys(1.0f32, false, marrow.rect(10.0f32, 20.0f32, 80.0f32, 16.0f32), "A", "")
+    assert n16_s1 == 2u64 && fg16_s1 == 24.0f32 && sh16_s1 == 25.0f32
+    assert (fg16_s1 - 21.0f32) == (35.0f32 - (fg16_s1 + FONT_LINE_H))
+
+    // Placeholder text uses the same vertical offset; odd h = 13 floors like vanilla (13 - 8) / 2 = 2.
+    let (ph12, ph12_sh, ph_n): (f32, f32, u64) =
+        u48_text_field_glyph_ys(1.0f32, false, marrow.rect(10.0f32, 20.0f32, 80.0f32, 12.0f32), "", "S")
+    assert ph_n == 2u64 && ph12 == 22.0f32 && ph12_sh == 23.0f32
+    let (fg13, sh13, n13): (f32, f32, u64) =
+        u48_text_field_glyph_ys(1.0f32, false, marrow.rect(10.0f32, 20.0f32, 80.0f32, 13.0f32), "A", "")
+    assert n13 == 2u64 && fg13 == 22.0f32 && sh13 == 23.0f32
+
+    // Logical GUI space at gui_scale = 2 (ui_scale = 1): h = 12 -> +2, h = 16 -> +4.
+    let (fg12_l2, sh12_l2, n12_l2): (f32, f32, u64) =
+        u48_text_field_glyph_ys(2.0f32, true, marrow.rect(10.0f32, 20.0f32, 80.0f32, 12.0f32), "A", "")
+    assert n12_l2 == 2u64 && fg12_l2 == 22.0f32 && sh12_l2 == 23.0f32
+    let (fg16_l2, sh16_l2, n16_l2): (f32, f32, u64) =
+        u48_text_field_glyph_ys(2.0f32, true, marrow.rect(10.0f32, 20.0f32, 80.0f32, 16.0f32), "A", "")
+    assert n16_l2 == 2u64 && fg16_l2 == 24.0f32 && sh16_l2 == 25.0f32
+
+    // Physical pixel space at gui_scale = 2 (ui_scale = 2): 12*2 = 24 -> +4 (2 px inner gap each
+    // side), 16*2 = 32 -> +8 (6 px inner gap each side), both staying on the 2 px texel grid.
+    let (fg12_s2, sh12_s2, n12_s2): (f32, f32, u64) =
+        u48_text_field_glyph_ys(2.0f32, false, marrow.rect(20.0f32, 40.0f32, 160.0f32, 24.0f32), "A", "")
+    assert n12_s2 == 2u64 && fg12_s2 == 44.0f32 && sh12_s2 == 46.0f32
+    assert (fg12_s2 - 42.0f32) == (62.0f32 - (fg12_s2 + FONT_LINE_H * 2.0f32))
+
+    let (fg16_s2, sh16_s2, n16_s2): (f32, f32, u64) =
+        u48_text_field_glyph_ys(2.0f32, false, marrow.rect(20.0f32, 40.0f32, 160.0f32, 32.0f32), "A", "")
+    assert n16_s2 == 2u64 && fg16_s2 == 48.0f32 && sh16_s2 == 50.0f32
+    assert (fg16_s2 - 42.0f32) == (70.0f32 - (fg16_s2 + FONT_LINE_H * 2.0f32))
 }

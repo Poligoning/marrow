@@ -1054,7 +1054,10 @@ priv fn draw_text_field_impl(
         let pad_x: f32 = s * 2.0f32
         let tx_base: f32 = inner.x + pad_x
         let avail_w: f32 = max_f32(inner.w - pad_x * 2.0f32, 0.0f32)
-        let ty: f32 = snap_px(sr.y + (sr.h - FONT_CAP_H * s) * 0.5f32)
+        // Center the 7 px cap glyph plus its 1 px drop shadow (FONT_LINE_H = 8) using floor,
+        // matching vanilla EditBox `y + (height - 8) / 2` with no 1 px downward bias on even heights.
+        let raw_ty: f32 = sr.y + (sr.h - FONT_LINE_H * s) * 0.5f32
+        let ty: f32 = if std.f32.is_finite(raw_ty) { std.f32.floor(raw_ty) } else { 0.0f32 }
         let caret_w: f32 = tf_measure_prefix_px(ctx, cur_text, cursor, s)
         let scroll_f: f32 = if scroll_x_px > 0i32 { scroll_x_px.to_f32() } else { 0.0f32 }
         let caret_budget: f32 = max_f32(avail_w - s, 0.0f32)

@@ -1,0 +1,426 @@
+namespace storage
+
+@budget(max_heap_allocs: 0)
+priv fn ct_zero_alloc_ledger_and_canon(l: MassLedger, c: Id28Canonicalizer, h: u64, folded: u64) -> (i64, i64, CanonicalItem, u64) {
+    let g: i64 = MassLedger.get(l, h, 3u32)
+    let t: i64 = MassLedger.total_for_item(l, h)
+    let r: CanonicalItem = Id28Canonicalizer.resolve_key(c, folded)
+    let s: u64 = episode_seed(DEFAULT_FUZZ_SEED, 7u64)
+    (g, t, r, s)
+}
+
+test "episode_seed and fuzz_rng are deterministic and independent" {
+    let s0: u64 = episode_seed(DEFAULT_FUZZ_SEED, 0u64)
+    let s1: u64 = episode_seed(DEFAULT_FUZZ_SEED, 1u64)
+    let s2: u64 = episode_seed(DEFAULT_FUZZ_SEED, 2u64)
+    assert s0 == episode_seed(DEFAULT_FUZZ_SEED, 0u64)
+    assert s0 != s1 && s1 != s2 && s0 != s2
+    // Matches splitmix64(root_seed ^ (ep_idx * 0x9E37_79B9_7F4A_7C15)).
+    let check_rng: prim.SplitMix64 = prim.SplitMix64.new(DEFAULT_FUZZ_SEED ^ 0x9E37_79B9_7F4A_7C15u64)
+    assert s1 == check_rng.next_u64()
+    // Wrapping multiply on large episode index does not trap.
+    let s_max: u64 = episode_seed(DEFAULT_FUZZ_SEED, std.u64.MAX)
+    assert s_max != 0u64
+    let r1: prim.SplitMix64 = fuzz_rng(s0)
+    let r2: prim.SplitMix64 = fuzz_rng(s0)
+    assert r1.next_u64() == r2.next_u64()
+}
+
+test "MassLedger tracks exact (item_hash, meta_id) counts and classifies violations" {
+    let iron: u64 = 0x1111_0000_0000_0001u64
+    let gold: u64 = 0x2222_0000_0000_0002u64
+
+    let start: MassLedger = MassLedger.new()
+    MassLedger.add(mut start, 0u64, 0u32, 99i64) // ignored
+    MassLedger.add(mut start, iron, 0u32, 0i64)  // ignored
+    assert MassLedger.is_empty(start)
+
+    MassLedger.add(mut start, gold, 0u32, 5i64)
+    MassLedger.add(mut start, iron, 3u32, 2i64)
+    MassLedger.add(mut start, iron, 0u32, 10i64)
+    assert MassLedger.len(start) == 3u64
+    assert MassLedger.get(start, iron, 0u32) == 10i64
+    assert MassLedger.get(start, iron, 3u32) == 2i64
+    assert MassLedger.get(start, iron, 99u32) == 0i64
+    assert MassLedger.total_for_item(start, iron) == 12i64
+
+    // Subtracting back to zero prunes the entry.
+    let tmp: MassLedger = MassLedger.clone_ledger(start)
+    MassLedger.sub(mut tmp, gold, 0u32, 5i64)
+    assert MassLedger.len(tmp) == 2u64
+    assert MassLedger.get(tmp, gold, 0u32) == 0i64
+
+    // Exact match -> Ok.
+    let eq_ok: ConservationReport = MassLedger.check_eq(start, MassLedger.clone_ledger(start))
+    assert ConservationReport.is_ok(eq_ok) && eq_ok.deltas.len() == 0u64
+
+    // Mid-episode: fewer items outside machine -> Ok with empty deltas.
+    let le_ok: ConservationReport = MassLedger.check_le(start, tmp)
+    assert ConservationReport.is_ok(le_ok) && le_ok.deltas.len() == 0u64
+
+    // End-of-episode: missing gold -> Void.
+    let eq_void: ConservationReport = MassLedger.check_eq(start, tmp)
+    assert eq_void.kind == .Void && eq_void.deltas.len() == 1u64
+    assert eq_void.deltas[0u64] == MassDelta { item_hash: gold, meta_id: 0u32, expected: 5i64, actual: 0i64 }
+
+    // Dupe: +1 iron (meta 0).
+    let duped: MassLedger = MassLedger.clone_ledger(start)
+    MassLedger.add(mut duped, iron, 0u32, 1i64)
+    assert MassLedger.check_eq(start, duped).kind == .Dupe
+    assert MassLedger.check_le(start, duped).kind == .Dupe
+
+    // Cross-item transmutation (1 iron -> 1 gold): zero scalar-weight shortcut, classified as Dupe.
+    let trans: MassLedger = MassLedger.clone_ledger(start)
+    MassLedger.sub(mut trans, iron, 0u32, 1i64)
+    MassLedger.add(mut trans, gold, 0u32, 1i64)
+    let tr_rep: ConservationReport = MassLedger.check_eq(start, trans)
+    assert tr_rep.kind == .Dupe && tr_rep.deltas.len() == 2u64
+    let tr_le: ConservationReport = MassLedger.check_le(start, trans)
+    assert tr_le.kind == .Dupe && tr_le.deltas.len() == 1u64
+    assert tr_le.deltas[0u64].item_hash == gold
+
+    // MetaLoss: (iron, meta=3) stripped to (iron, meta=0) keeping exact per-item total 12.
+    let stripped: MassLedger = MassLedger.clone_ledger(start)
+    MassLedger.sub(mut stripped, iron, 3u32, 2i64)
+    MassLedger.add(mut stripped, iron, 0u32, 2i64)
+    let ml_eq: ConservationReport = MassLedger.check_eq(start, stripped)
+    assert ml_eq.kind == .MetaLoss && ml_eq.deltas.len() == 2u64
+    let ml_le: ConservationReport = MassLedger.check_le(start, stripped)
+    assert ml_le.kind == .MetaLoss && ml_le.deltas.len() == 2u64
+
+    // Negative actual count in check_le -> Void.
+    let neg: MassLedger = MassLedger.new()
+    MassLedger.sub(mut neg, iron, 0u32, 1i64)
+    assert MassLedger.check_le(start, neg).kind == .Void
+
+    // Overflow-safe i64 extremes: summing two I64_MAX entries across distinct meta_ids must not overflow.
+    let big_a: MassLedger = MassLedger.new()
+    MassLedger.add(mut big_a, iron, 1u32, resource.I64_MAX)
+    MassLedger.add(mut big_a, iron, 2u32, resource.I64_MAX)
+    let big_b: MassLedger = MassLedger.new()
+    MassLedger.add(mut big_b, iron, 3u32, resource.I64_MAX)
+    MassLedger.add(mut big_b, iron, 4u32, resource.I64_MAX)
+    assert !big_a.overflowed && !big_b.overflowed
+    assert MassLedger.check_eq(big_a, big_b).kind == .MetaLoss
+
+    // Single-key overflow fails closed as Dupe.
+    let ov: MassLedger = MassLedger.new()
+    MassLedger.add(mut ov, iron, 0u32, resource.I64_MAX)
+    MassLedger.add(mut ov, iron, 0u32, 1i64)
+    assert ov.overflowed
+    assert MassLedger.check_eq(ov, ov).kind == .Dupe
+    assert MassLedger.check_le(ov, ov).kind == .Dupe
+
+    // Subtracting I64_MIN from 0 overflows safely without trapping.
+    let ov_sub: MassLedger = MassLedger.new()
+    MassLedger.sub(mut ov_sub, iron, 0u32, resource.I64_MIN)
+    assert ov_sub.overflowed
+
+    // Stack-bound helper and ViolationKind tags.
+    assert check_stack_bounds(16i64, 16i32) == .Ok
+    assert check_stack_bounds(17i64, 16i32) == .OverMaxStack
+    assert check_stack_bounds(65i64, 0i32) == .OverMaxStack
+    assert check_stack_bounds(-1i64, 64i32) == .Void
+    assert ViolationKind.as_str(.Ok) == "ok"
+    assert ViolationKind.as_str(.Dupe) == "dupe"
+    assert ViolationKind.as_str(.Void) == "void"
+    assert ViolationKind.as_str(.MetaLoss) == "meta_loss"
+    assert ViolationKind.as_str(.OverMaxStack) == "over_max_stack"
+    assert ViolationKind.as_str(.SelfDropMismatch) == "self_drop_mismatch"
+    assert ViolationKind.as_str(.RetainedUnrecovered) == "retained_unrecovered"
+    assert ViolationKind.as_str(.Trap) == "trap"
+    assert ViolationKind.as_str(.Timeout) == "timeout"
+}
+
+test "Id28Canonicalizer resolves raw XXH64 and folded ResourceKeys with collision safety" {
+    assert fold_id28(0u64) == 1u32
+    assert fold_id28(0x12u64 << 56u64) == 1u32
+    let col_a: u64 = 0xA123_4567_89AB_CDEFu64
+    let col_b: u64 = 0xB123_4567_89AB_CDEFu64
+    assert fold_id28(col_a) == 0x0B9F_9B97u32
+    assert fold_id28(col_b) == 0x0B9F_9B97u32
+
+    let iron: u64 = 0xD2E6_3AF1_F35C_62B1u64
+    // Raw 64-bit hash whose top nibble happens to be 0 (looks like ResourceKind.Item if unchecked).
+    let low_nibble: u64 = 0x0456_789A_BCDE_F012u64
+    let mod_item: u64 = 0x7777_8888_9999_AAAAu64
+
+    let c: Id28Canonicalizer = Id28Canonicalizer.new()
+    assert !Id28Canonicalizer.register(mut c, 0u64)
+    assert Id28Canonicalizer.register(mut c, iron)
+    assert Id28Canonicalizer.register(mut c, iron) // idempotent
+    assert Id28Canonicalizer.register(mut c, low_nibble)
+    assert Id28Canonicalizer.register(mut c, col_a)
+    assert !Id28Canonicalizer.register(mut c, col_b) // collision flagged
+    Id28Canonicalizer.register_def_id(mut c, 42u32, mod_item)
+    // Registering a def_id equal to iron's id28 must NOT shadow iron's folded id28.
+    Id28Canonicalizer.register_def_id(mut c, fold_id28(iron), mod_item)
+
+    assert Id28Canonicalizer.len(c) == 5u64
+    assert Id28Canonicalizer.collision_count(c) == 1u64
+    assert Id28Canonicalizer.has_collision(c, 0x0B9F_9B97u32)
+    assert !Id28Canonicalizer.has_collision(c, fold_id28(iron))
+    let cands: Vec<u64> = Id28Canonicalizer.candidates(c, 0x0B9F_9B97u32)
+    assert cands.len() == 2u64 && cands[0u64] == col_a && cands[1u64] == col_b
+
+    // Empty and malformed folded keys.
+    assert Id28Canonicalizer.resolve_key(c, 0u64).status == .Empty
+    assert Id28Canonicalizer.resolve_key(c, 7u64).status == .Invalid
+
+    // Exact 64-bit hashes always resolve unambiguously, including top-nibble-0 and colliding pairs.
+    let r_low: CanonicalItem = Id28Canonicalizer.resolve(c, low_nibble, 9u32)
+    assert r_low.status == .ExactHash && r_low.item_hash == low_nibble && r_low.meta_id == 9u32 && !r_low.ambiguous
+    let r_a: CanonicalItem = Id28Canonicalizer.resolve(c, col_a, 0u32)
+    let r_b: CanonicalItem = Id28Canonicalizer.resolve(c, col_b, 0u32)
+    assert r_a.status == .ExactHash && r_a.item_hash == col_a && !r_a.ambiguous
+    assert r_b.status == .ExactHash && r_b.item_hash == col_b && !r_b.ambiguous
+
+    // Unique folded ResourceKey resolves back to full 64-bit hash and preserves meta_id.
+    let folded_iron: resource.ResourceKey = pack_folded_item_key(iron, 12u32)
+    let r_fi: CanonicalItem = Id28Canonicalizer.resolve_resource_key(c, folded_iron)
+    assert r_fi.status == .FoldedUnique && r_fi.item_hash == iron && r_fi.meta_id == 12u32 && !r_fi.ambiguous
+
+    // META_ID_INVALID is preserved from either packed or explicit meta.
+    let r_inv: CanonicalItem = Id28Canonicalizer.resolve(c, pack_folded_item_key(iron, 0u32).bits, META_ID_INVALID)
+    assert r_inv.meta_id == META_ID_INVALID
+    let r_inv2: CanonicalItem = Id28Canonicalizer.resolve(c, pack_folded_item_key(iron, META_ID_INVALID).bits, 5u32)
+    assert r_inv2.meta_id == META_ID_INVALID
+
+    // Colliding folded ResourceKey is flagged FoldedAmbiguous and never silently mapped to col_a or col_b.
+    let folded_col: resource.ResourceKey = pack_folded_item_key(col_a, 3u32)
+    let r_fc: CanonicalItem = Id28Canonicalizer.resolve_resource_key(c, folded_col)
+    assert r_fc.status == .FoldedAmbiguous && r_fc.ambiguous
+    assert r_fc.item_hash != col_a && r_fc.item_hash != col_b && r_fc.meta_id == 3u32
+
+    // def_id fallback when no folded id28 matches.
+    let r_def: CanonicalItem = Id28Canonicalizer.resolve_resource_key(c, resource.key_new(.Item, 42u32, 5u32))
+    assert r_def.status == .FoldedDefId && r_def.item_hash == mod_item && r_def.meta_id == 5u32
+
+    // Unknown folded and unknown raw.
+    let r_fu: CanonicalItem = Id28Canonicalizer.resolve_resource_key(c, resource.key_new(.Item, 0x0012_3456u32, 1u32))
+    assert r_fu.status == .FoldedUnknown && r_fu.item_hash == (0x0012_3456u64 << 32u64) && r_fu.meta_id == 1u32
+    let r_ru: CanonicalItem = Id28Canonicalizer.resolve(c, 0xFEDC_BA98_7654_3210u64, 4u32)
+    assert r_ru.status == .RawUnknown && r_ru.item_hash == 0xFEDC_BA98_7654_3210u64 && r_ru.meta_id == 4u32
+
+    // Zero-alloc hot-path check + MassLedger.add_canonical.
+    let l: MassLedger = MassLedger.new()
+    let _ = MassLedger.add_canonical(mut l, c, iron, 3u32, 4i64)
+    let _ = MassLedger.add_canonical(mut l, c, pack_folded_item_key(iron, 3u32).bits, 0u32, 6i64)
+    let (g, t, zr, _): (i64, i64, CanonicalItem, u64) = ct_zero_alloc_ledger_and_canon(l, c, iron, folded_iron.bits)
+    assert g == 10i64 && t == 10i64 && zr.item_hash == iron
+}
+
+priv fn ct_has_u64(xs: [u64], v: u64) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == v {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+test "3-pass EpisodeShrinker minimizes 100 steps, fault bits, and initial inventory keeping violation kind" {
+    // Pass 1: 100 steps, Dupe requires steps {7, 31, 58} (with a decoy Void at step 7 alone!).
+    // Pass 2: step 31 requires fault bit 0x02 (set_carried) out of 0x1F; all other faults are noise.
+    // Pass 3: 36 initial inventory slots; Dupe requires slots {2, 29}.
+    let faults: Vec<u32> = Vec.filled<u32>(100u64, 0u32)
+    faults[7u64] = 0x05u32
+    faults[31u64] = 0x1Fu32
+    faults[58u64] = 0x10u32
+    faults[90u64] = 0x01u32
+
+    let res: ShrinkResult = shrink_episode(
+        100u64,
+        .Some(58u64),
+        faults.view_of(),
+        36u64,
+        .Dupe,
+        DEFAULT_SHRINK_MAX_PROBES,
+        |cand: ShrinkCandidate| -> ViolationKind {
+            let has7: bool = ct_has_u64(cand.step_indices.view_of(), 7u64)
+            let has31: bool = false
+            let has31_fault: bool = false
+            let i: u64 = 0u64
+            while i < cand.step_indices.len() {
+                if cand.step_indices[i] == 31u64 {
+                    has31 = true
+                    has31_fault = (cand.step_faults[i] & 0x02u32) != 0u32
+                }
+                i += 1u64
+            }
+            let has58: bool = ct_has_u64(cand.step_indices.view_of(), 58u64)
+            let has_inv: bool = ct_has_u64(cand.inv_indices.view_of(), 2u64) && ct_has_u64(cand.inv_indices.view_of(), 29u64)
+            if has7 && has31 && has31_fault && has58 && has_inv {
+                .Dupe
+            } else if has7 {
+                // Different violation kind must NOT be accepted while shrinking a Dupe!
+                .Void
+            } else {
+                .Ok
+            }
+        },
+    )
+    assert !res.budget_exhausted
+    assert res.target_kind == .Dupe
+    assert res.best.step_indices.len() == 3u64
+    assert res.best.step_indices[0u64] == 7u64
+    assert res.best.step_indices[1u64] == 31u64
+    assert res.best.step_indices[2u64] == 58u64
+    assert res.best.step_faults[0u64] == 0u32
+    assert res.best.step_faults[1u64] == 0x02u32
+    assert res.best.step_faults[2u64] == 0u32
+    assert res.best.inv_indices.len() == 2u64
+    assert res.best.inv_indices[0u64] == 2u64
+    assert res.best.inv_indices[1u64] == 29u64
+
+    // Clear-all fast path in Pass 2 + imprecise fail_step fallback + empty-inventory shrink.
+    let f2: [u32; 4] = [0x01u32, 0x02u32, 0x04u32, 0x08u32]
+    let res2: ShrinkResult = shrink_episode(
+        4u64,
+        .Some(1u64), // too early: step 3 is actually required, so truncation probe is rejected
+        f2,
+        4u64,
+        .MetaLoss,
+        128u64,
+        |cand: ShrinkCandidate| -> ViolationKind {
+            if ct_has_u64(cand.step_indices.view_of(), 3u64) { .MetaLoss } else { .Ok }
+        },
+    )
+    assert res2.best.step_indices.len() == 1u64 && res2.best.step_indices[0u64] == 3u64
+    assert res2.best.step_faults[0u64] == 0u32
+    assert res2.best.inv_indices.len() == 0u64
+
+    // Full-inventory-required bug keeps all 36 slots.
+    let kept: Vec<u64> = ddmin_indices(36u64, 512u64, |xs: [u64]| -> bool { xs.len() == 36u64 })
+    assert kept.len() == 36u64
+
+    // Always-failing predicate shrinks to empty [].
+    let empty_min: Vec<u64> = ddmin_indices(10u64, 128u64, |_xs: [u64]| -> bool { true })
+    assert empty_min.len() == 0u64
+
+    // Probe budget cap stops cleanly and sets budget_exhausted.
+    let no_f: [u32; 1] = [0u32; 1]
+    let capped: ShrinkResult = shrink_episode(
+        50u64,
+        .None,
+        no_f[0..0],
+        10u64,
+        .Void,
+        3u64,
+        |cand: ShrinkCandidate| -> ViolationKind {
+            if cand.step_indices.len() == 50u64 { .Void } else { .Ok }
+        },
+    )
+    assert capped.budget_exhausted && capped.probes == 3u64
+
+    // Pull-based API: Pass 2 clear-all fast path drops all faults across 2+ surviving steps in 1 probe,
+    // and finishing on the exact max_probes count does not falsely flag budget_exhausted.
+    let f3: [u32; 2] = [0x03u32, 0x0Cu32]
+    let sh: EpisodeShrinker = EpisodeShrinker.with_max_probes(2u64, .Some(std.u64.MAX), f3, 0u64, .Trap, 3u64)
+    while EpisodeShrinker.next_candidate(mut sh) is .Some(cand) {
+        let got: ViolationKind = if cand.step_indices.len() == 2u64 { .Trap } else { .Ok }
+        EpisodeShrinker.report(mut sh, got)
+    }
+    let fin: ShrinkResult = EpisodeShrinker.finish(sh)
+    assert fin.probes == 3u64 && !fin.budget_exhausted
+    assert fin.best.step_faults[0u64] == 0u32 && fin.best.step_faults[1u64] == 0u32
+
+    // DdminState.is_done, MassLedger.clear/sub_stack, ConservationReport.ok, ViolationKind.is_ok, MassKey.
+    let d0: DdminState = DdminState.new(0u64, 0u64)
+    assert DdminState.is_done(d0)
+    assert ViolationKind.is_ok(.Ok) && !ViolationKind.is_ok(.Dupe)
+    assert ConservationReport.is_ok(ConservationReport.ok())
+    let mk: MassKey = MassKey { item_hash: CF_ITEM_IRON, meta_id: 0u32 }
+    let ml: MassLedger = MassLedger.new()
+    MassLedger.add_stack(mut ml, SlotStack.new(mk.item_hash, 5i32, 64i32, mk.meta_id))
+    MassLedger.sub_stack(mut ml, SlotStack.new(mk.item_hash, 2i32, 64i32, mk.meta_id))
+    assert MassLedger.get(ml, mk.item_hash, mk.meta_id) == 3i64
+    MassLedger.clear(mut ml)
+    assert MassLedger.is_empty(ml) && !ml.overflowed
+
+    // check_session_stack_bounds catches slot override and carried overflow while ignoring GhostFilter.
+    let sb: ContainerSession = cf_build_session()
+    assert ContainerSession.set_slot(mut sb, CF_SLOT_GHOST_1.to_u16(), SlotStack.new(CF_ITEM_PICK, 50i32, 1i32, 0u32))
+    assert ConservationReport.is_ok(check_session_stack_bounds(sb))
+    assert ContainerSession.set_slot(mut sb, CF_SLOT_INPUT_1.to_u16(), SlotStack.new(CF_ITEM_IRON, 9i32, 64i32, 0u32))
+    sb.carried = SlotStack.new(CF_ITEM_PEARL, 17i32, 16i32, 0u32)
+    let sb_rep: ConservationReport = check_session_stack_bounds(sb)
+    assert sb_rep.kind == .OverMaxStack && sb_rep.deltas.len() == 2u64
+}
+
+test "ContainerSession never merges META_ID_INVALID stacks and preserves max_stack on swap" {
+    let s: ContainerSession = cf_build_session()
+    let a: SlotStack = SlotStack.new(CF_ITEM_IRON, 2i32, 16i32, META_ID_INVALID)
+    let b: SlotStack = SlotStack.new(CF_ITEM_IRON, 20i32, 64i32, META_ID_INVALID)
+    assert ContainerSession.set_slot(mut s, 0u16, a)
+    s.carried = b
+
+    // Left-click swaps the two distinct opaque stacks and preserves each stack's own max_stack.
+    let r1: ClickResult = apply_click(mut s, s.screen_rev, 0i32, .PickupLeft, 0i32, false, true)
+    assert r1.status == .Applied
+    assert s.slots[0u64] == b
+    assert s.carried == a
+    assert ConservationReport.is_ok(check_session_stack_bounds(s))
+
+    // Right-click also swaps instead of merging 1 item into slot 0.
+    let r2: ClickResult = apply_click(mut s, s.screen_rev, 0i32, .PickupRight, 0i32, false, true)
+    assert r2.status == .Applied
+    assert s.slots[0u64] == a
+    assert s.carried == b
+
+    // PickupAll on an empty slot while carrying META_ID_INVALID never gathers slot 0.
+    let r3: ClickResult = apply_click(mut s, s.screen_rev, 1i32, .PickupAll, 0i32, false, true)
+    assert r3.status == .NoChange
+    assert s.slots[0u64] == a && s.carried == b
+
+    // MachineOutput holding META_ID_INVALID never merges into carried META_ID_INVALID.
+    assert ContainerSession.set_slot(mut s, CF_SLOT_OUTPUT.to_u16(), SlotStack.new(CF_ITEM_IRON, 1i32, 64i32, META_ID_INVALID))
+    let r4: ClickResult = apply_click(mut s, s.screen_rev, CF_SLOT_OUTPUT.to_i32(), .PickupLeft, 0i32, false, true)
+    assert r4.status == .NoChange
+
+    // QuickMove routes META_ID_INVALID into an empty slot instead of merging onto slot 0.
+    assert ContainerSession.set_slot(mut s, CF_SLOT_INPUT_0.to_u16(), SlotStack.new(CF_ITEM_IRON, 3i32, 64i32, META_ID_INVALID))
+    let r5: ClickResult = apply_click(mut s, s.screen_rev, 0i32, .QuickMove, 0i32, false, true)
+    assert r5.status == .Applied
+    assert s.slots[CF_SLOT_INPUT_0].count == 3i32
+    assert s.slots[CF_SLOT_INPUT_1] == a
+
+    // QuickCraft drag never merges carried META_ID_INVALID onto occupied META_ID_INVALID slot.
+    let _ = apply_click(mut s, s.screen_rev, CONTAINER_SLOT_OUTSIDE, .QuickCraft, QUICK_CRAFT_BEGIN_LEFT, false, true)
+    let _ = apply_click(mut s, s.screen_rev, CF_SLOT_INPUT_0.to_i32(), .QuickCraft, QUICK_CRAFT_ADD_LEFT, false, true)
+    let r6: ClickResult = apply_click(mut s, s.screen_rev, CONTAINER_SLOT_OUTSIDE, .QuickCraft, QUICK_CRAFT_END_LEFT, false, true)
+    assert r6.status == .NoChange
+    assert s.slots[CF_SLOT_INPUT_0].count == 3i32
+    assert s.carried == b
+
+    // Identical-count, identical-max META_ID_INVALID swap reports NoChange (no phantom Applied).
+    assert ContainerSession.set_slot(mut s, 2u16, b)
+    let r7: ClickResult = apply_click(mut s, s.screen_rev, 2i32, .PickupLeft, 0i32, false, true)
+    assert r7.status == .NoChange && r7.dirty_count == 0u32 && !r7.carried_changed
+}
+
+test "fuzz_container_session conserves exact mass across all SlotActions and profiles" {
+    let empty_rep: ContainerFuzzReport = fuzz_container_session(DEFAULT_FUZZ_SEED, 0u64, 10u64)
+    assert empty_rep.ok && empty_rep.total_steps == 0u64
+
+    let rep: ContainerFuzzReport = fuzz_container_session(DEFAULT_FUZZ_SEED, 120u64, 80u64)
+    if rep.first_violation is .Some(f) {
+        let tag: str = ViolationKind.as_str(f.kind)
+        std.r#test.assert_msg(false, "fuzz violation ${tag} ep=${f.episode} seed=${f.episode_seed} raw=${f.raw_steps} shrunk=${f.shrunk_steps}")
+    }
+    assert rep.ok
+    assert rep.runs_completed == 120u64
+    assert rep.total_steps == 9600u64
+    assert rep.applied_steps > 1000u64
+    // All 10 SlotAction variants (bits 0..=9) were exercised.
+    assert rep.actions_seen_mask == 0x03FFu16
+
+    // Deterministic replay produces identical counts.
+    let rep2: ContainerFuzzReport = fuzz_container_session(DEFAULT_FUZZ_SEED, 12u64, 40u64)
+    let rep3: ContainerFuzzReport = fuzz_container_session(DEFAULT_FUZZ_SEED, 12u64, 40u64)
+    assert rep2.ok && rep3.ok
+    assert rep2.applied_steps == rep3.applied_steps
+    assert rep2.actions_seen_mask == rep3.actions_seen_mask
+}

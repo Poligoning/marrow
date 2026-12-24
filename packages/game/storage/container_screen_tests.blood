@@ -170,6 +170,18 @@ test "slot stacks merge only with equal item and metadata" {
     assert !SlotStack.can_merge(s1, s3)
     assert !SlotStack.can_merge(s1, s4)
     assert !SlotStack.can_merge(s1, empty)
+
+    // META_ID_INVALID still round-trips through MirrorSlot above, but never merges.
+    let inv1: SlotStack = SlotStack.new(CST_ITEM_STONE, 2i32, 64i32, META_ID_INVALID)
+    let inv2: SlotStack = SlotStack.new(CST_ITEM_STONE, 3i32, 64i32, META_ID_INVALID)
+    let plain: SlotStack = SlotStack.new(CST_ITEM_STONE, 2i32, 64i32, 0u32)
+    assert !SlotStack.can_merge(inv1, inv2)
+    assert !SlotStack.can_merge(inv1, inv1)
+    assert !SlotStack.can_merge(inv1, s1)
+    assert !SlotStack.can_merge(s1, inv1)
+    assert !SlotStack.can_merge(inv1, plain)
+    assert !SlotStack.can_merge(plain, inv1)
+    assert !mirror_slot_can_stack(slot_stack_to_mirror(inv1), slot_stack_to_mirror(inv2))
 }
 
 test "reach is 8 blocks from the block center in the same dimension" {

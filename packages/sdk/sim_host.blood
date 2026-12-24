@@ -20,6 +20,67 @@ priv const SIM_RAY_INF: f64 = 1.0e30f64
 priv const SIM_MAT_LUT_CAP: u64 = 4095u64
 priv const SIM_ENTITY_DROPPED_ITEM: u32 = 0x7FFF_FFFFu32
 priv const SIM_I32_MAX_I64: i64 = 2147483647i64
+priv const SIM_META_ID_INVALID: u32 = 0xFFFF_FFFFu32
+priv const SIM_CARRIED_SLOT: u16 = 41u16
+
+/// `SimFaultConfig.mask` bit selecting `WorldWrite.set_player_slot` (returns `false`).
+pub const SIM_FAULT_SET_PLAYER_SLOT: u8 = 1u8
+/// `SimFaultConfig.mask` bit selecting `WorldWrite.set_carried` (returns `false`).
+pub const SIM_FAULT_SET_CARRIED: u8 = 2u8
+/// `SimFaultConfig.mask` bit selecting `WorldWrite.drop_item` (returns `ai.ENTITY_NULL`).
+pub const SIM_FAULT_DROP_ITEM: u8 = 4u8
+/// `SimFaultConfig.mask` bit selecting `WorldWrite.component_intern` (returns `false`).
+pub const SIM_FAULT_COMPONENT_INTERN: u8 = 8u8
+/// `SimFaultConfig.mask` bit selecting `Save.save_blob` (returns `false`).
+pub const SIM_FAULT_SAVE_BLOB: u8 = 16u8
+/// Bitmask covering all five `SIM_FAULT_*` fault-injection targets.
+pub const SIM_FAULT_ALL: u8 = 0x1Fu8
+/// Sentinel `SimFaultConfig.count` value that fails every matching operation until cleared.
+pub const SIM_FAULT_COUNT_ALL: u16 = 0xFFFFu16
+
+/// Deterministic fault-injection schedule applied by `SimHost` to mutating host operations.
+///
+/// Matches the `marrow.ctl.fuzz_fault` bit layout (`mask`, `skip`, `count`) without adding
+/// or changing any SDK service opcode.
+@derive(Copy, Eq)
+pub struct SimFaultConfig {
+    /// Bitmask of `SIM_FAULT_*` operations eligible to fail (`0` disables fault injection).
+    pub mask: u8
+    /// Number of matching valid calls allowed to succeed before failing (`0` fails the next call).
+    pub skip: u16
+    /// Number of consecutive matching calls to fail (`SIM_FAULT_COUNT_ALL` fails all until cleared).
+    pub count: u16
+}
+
+/// Returns an inactive `SimFaultConfig` with all faults disabled.
+@budget(max_heap_allocs: 0)
+pub fn SimFaultConfig.none() -> SimFaultConfig {
+    SimFaultConfig { mask: 0u8, skip: 0u16, count: 0u16 }
+}
+
+/// Returns a `SimFaultConfig` that fails the next `count` matching calls in `mask`.
+@budget(max_heap_allocs: 0)
+pub fn SimFaultConfig.fail_next(mask: u8, count: u16) -> SimFaultConfig {
+    SimFaultConfig { mask: mask & SIM_FAULT_ALL, skip: 0u16, count }
+}
+
+/// Returns a `SimFaultConfig` that lets `skip` matching calls succeed, then fails `count` calls.
+@budget(max_heap_allocs: 0)
+pub fn SimFaultConfig.fail_after(mask: u8, skip: u16, count: u16) -> SimFaultConfig {
+    SimFaultConfig { mask: mask & SIM_FAULT_ALL, skip, count }
+}
+
+/// Returns a `SimFaultConfig` that fails every matching call in `mask` until cleared.
+@budget(max_heap_allocs: 0)
+pub fn SimFaultConfig.fail_always(mask: u8) -> SimFaultConfig {
+    SimFaultConfig { mask: mask & SIM_FAULT_ALL, skip: 0u16, count: SIM_FAULT_COUNT_ALL }
+}
+
+/// Returns `true` when `cfg` has at least one enabled `SIM_FAULT_*` bit and a non-zero `count`.
+@budget(max_heap_allocs: 0)
+pub fn SimFaultConfig.is_active(cfg: SimFaultConfig) -> bool {
+    (cfg.mask & SIM_FAULT_ALL) != 0u8 && cfg.count > 0u16
+}
 
 // A dropped item reaches the game as a packed block position: 26 bits for x and z, 12 for y and 16 for
 // the dimension. The comparisons are false for NaN, so they also refuse a position that is no number.
@@ -1904,6 +1965,8 @@ pub struct SimState {
     pub block_appearances: Map<u32, BlockAppearance>
     /// Simulated per-biome `BiomeTint` keyed by numeric biome ID.
     pub biome_tints: Map<u32, BiomeTint>
+    /// Active deterministic fault-injection schedule for `SimHost` write operations.
+    pub faults: SimFaultConfig
 }
 
 /// Simulated UUID, custom name, and held or dropped item state for one entity in `SimState`.
@@ -2425,6 +2488,7 @@ pub fn SimState.new() -> SimState {
         appearance_epoch: 0u64
         block_appearances: Map.new<u32, BlockAppearance>()
         biome_tints: Map.new<u32, BiomeTint>()
+        faults: SimFaultConfig.none()
     }
 }
 
@@ -2457,6 +2521,137 @@ priv fn get_block_locked(st: SimState, dim: i32, x: i32, y: i32, z: i32) -> u32 
         return 0u32
     }
     st.dims[idx].blocks.lookup(pack_block_pos(x, y, z)) ?? 0u32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sim_stack_meta_id(stack: StackHandle) -> u32 {
+    (stack.aux_val & 0xFFFF_FFFFu64).to_u32()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sim_stack_has_invalid_meta(stack: StackHandle) -> bool {
+    !stack_handle_is_empty(stack) && sim_stack_meta_id(stack) == SIM_META_ID_INVALID
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sim_slot_details_max_stack(st: SimState, player_id: u32, slot: u16) -> Option<u32> {
+    if st.player_item_details.get_view(sim_player_item_key(player_id, slot)) is .Some(item) {
+        if item.details.max_stack > 0u32 {
+            return .Some(item.details.max_stack)
+        }
+    }
+    .None
+}
+
+// Resolves an explicitly known `max_stack` for `stack` from `st.player_item_details` when a
+// non-empty slot (or carried slot 41) of the same player holds the same `(key, meta_id)`.
+@budget(max_heap_allocs: 0)
+priv fn sim_known_max_stack_locked(
+    st: SimState,
+    player_idx: u64,
+    player_id: u32,
+    target_slot: u16,
+    stack: StackHandle,
+) -> Option<u32> {
+    if stack_handle_is_empty(stack) || st.player_item_details.len() == 0u64 {
+        return .None
+    }
+    let want_key: u64 = stack.key.bits
+    let want_meta: u32 = sim_stack_meta_id(stack)
+    let inv_len: u64 = st.players[player_idx].inv.len()
+    if target_slot == SIM_CARRIED_SLOT {
+        let cur: StackHandle = st.players[player_idx].cursor
+        if !stack_handle_is_empty(cur) && cur.key.bits == want_key && sim_stack_meta_id(cur) == want_meta {
+            if sim_slot_details_max_stack(st, player_id, SIM_CARRIED_SLOT) is .Some(ms) {
+                return .Some(ms)
+            }
+        }
+    } else if target_slot.to_u64() < inv_len {
+        let prev: StackHandle = st.players[player_idx].inv[target_slot.to_u64()]
+        if !stack_handle_is_empty(prev) && prev.key.bits == want_key && sim_stack_meta_id(prev) == want_meta {
+            if sim_slot_details_max_stack(st, player_id, target_slot) is .Some(ms) {
+                return .Some(ms)
+            }
+        }
+    }
+    let i: u64 = 0u64
+    while i < inv_len && i < 65535u64 {
+        let su: u16 = i.to_u16()
+        if su != target_slot {
+            let entry: StackHandle = st.players[player_idx].inv[i]
+            if !stack_handle_is_empty(entry) && entry.key.bits == want_key && sim_stack_meta_id(entry) == want_meta {
+                if sim_slot_details_max_stack(st, player_id, su) is .Some(ms) {
+                    return .Some(ms)
+                }
+            }
+        }
+        i += 1u64
+    }
+    if target_slot != SIM_CARRIED_SLOT {
+        let cur: StackHandle = st.players[player_idx].cursor
+        if !stack_handle_is_empty(cur) && cur.key.bits == want_key && sim_stack_meta_id(cur) == want_meta {
+            if sim_slot_details_max_stack(st, player_id, SIM_CARRIED_SLOT) is .Some(ms) {
+                return .Some(ms)
+            }
+        }
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sim_consume_fault_locked(mut st: SimState, bit: u8) -> bool {
+    if (st.faults.mask & bit) == 0u8 || st.faults.count == 0u16 {
+        return false
+    }
+    if st.faults.skip > 0u16 {
+        st.faults.skip -= 1u16
+        return false
+    }
+    if st.faults.count != SIM_FAULT_COUNT_ALL {
+        st.faults.count -= 1u16
+        if st.faults.count == 0u16 {
+            st.faults.mask = 0u8
+        }
+    }
+    true
+}
+
+/// Replaces the active `SimFaultConfig` on an already-locked `SimState` (masking unknown bits).
+@budget(max_heap_allocs: 0)
+pub fn sim_set_faults_locked(mut st: SimState, cfg: SimFaultConfig) {
+    let masked: u8 = cfg.mask & SIM_FAULT_ALL
+    st.faults = if masked == 0u8 || cfg.count == 0u16 {
+        SimFaultConfig.none()
+    } else {
+        SimFaultConfig { mask: masked, skip: cfg.skip, count: cfg.count }
+    }
+}
+
+/// Clears all active fault injection on an already-locked `SimState`.
+@budget(max_heap_allocs: 0)
+pub fn sim_clear_faults_locked(mut st: SimState) {
+    st.faults = SimFaultConfig.none()
+}
+
+/// Replaces the active `SimFaultConfig` on `s` (masking unknown bits).
+pub fn sim_set_faults(s: std.sync.Shared<std.sync.Mutex<SimState>>, cfg: SimFaultConfig) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        sim_set_faults_locked(mut st, cfg)
+    })
+}
+
+/// Clears all active fault injection on `s`.
+pub fn sim_clear_faults(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        sim_clear_faults_locked(mut st)
+    })
+}
+
+/// Returns a copy of the current `SimFaultConfig` (including remaining `skip` and `count`) on `s`.
+pub fn sim_faults(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> SimFaultConfig {
+    std.sync.Shared.with_mutex<SimState, SimFaultConfig>(s, |mut st: SimState| -> SimFaultConfig {
+        st.faults
+    })
 }
 
 /// Reads the simulated `(sent, confirmed)` block-action ack pair from an already-locked `SimState`.

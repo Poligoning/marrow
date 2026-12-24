@@ -4552,7 +4552,23 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             if si >= st.players[idx].inv.len() {
                 return false
             }
-            st.players[idx].inv[si] = stack
+            let prev: StackHandle = st.players[idx].inv[si]
+            if sim_stack_has_invalid_meta(prev) || sim_stack_has_invalid_meta(stack) {
+                return false
+            }
+            if sim_known_max_stack_locked(st, idx, player_id, slot, stack) is .Some(ms) {
+                if stack.amount > ms.to_i64() {
+                    return false
+                }
+            }
+            if sim_consume_fault_locked(mut st, SIM_FAULT_SET_PLAYER_SLOT) {
+                return false
+            }
+            st.players[idx].inv[si] = if stack_handle_is_empty(stack) {
+                stack_handle_empty()
+            } else {
+                stack
+            }
             true
         })
     }
@@ -4561,7 +4577,23 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             let .Some(idx) = find_player_idx(st, player_id) else {
                 return false
             }
-            st.players[idx].cursor = stack
+            let prev: StackHandle = st.players[idx].cursor
+            if sim_stack_has_invalid_meta(prev) || sim_stack_has_invalid_meta(stack) {
+                return false
+            }
+            if sim_known_max_stack_locked(st, idx, player_id, SIM_CARRIED_SLOT, stack) is .Some(ms) {
+                if stack.amount > ms.to_i64() {
+                    return false
+                }
+            }
+            if sim_consume_fault_locked(mut st, SIM_FAULT_SET_CARRIED) {
+                return false
+            }
+            st.players[idx].cursor = if stack_handle_is_empty(stack) {
+                stack_handle_empty()
+            } else {
+                stack
+            }
             true
         })
     }
@@ -4574,6 +4606,9 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             return ai.ENTITY_NULL
         }
         std.sync.Shared.with_mutex<SimState, ai.EntityId>(s, |mut st: SimState| -> ai.EntityId {
+            if sim_consume_fault_locked(mut st, SIM_FAULT_DROP_ITEM) {
+                return ai.ENTITY_NULL
+            }
             let eid: ai.EntityId = ai.EntityWorld.spawn(
                 mut st.entities,
                 SIM_ENTITY_DROPPED_ITEM,
@@ -5315,6 +5350,9 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             return false
         }
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if sim_consume_fault_locked(mut st, SIM_FAULT_COMPONENT_INTERN) {
+                return false
+            }
             if st.interned_components.get_view(meta_id) is .Some(existing) {
                 return std.bytes.eq(existing.view_of(), payload)
             }
@@ -5429,6 +5467,9 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
     fn save_blob(key: u64, data: [u8]) -> bool {
         let copied: Vec<u8> = copy_slice_to_vec(data)
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if sim_consume_fault_locked(mut st, SIM_FAULT_SAVE_BLOB) {
+                return false
+            }
             st.save_blobs.insert(key, move copied)
             st.save_dirty = true
             true

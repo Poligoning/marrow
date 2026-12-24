@@ -628,9 +628,10 @@ pub struct SlotExEvent {
     pub shift_clicked: bool
     /// `true` while the pointer hovers the slot with the primary button held.
     pub held: bool
-    /// `true` when this slot triggered a double-click pickup-all gather on this frame.
+    /// `true` when this slot received a double-click gesture on this frame.
     pub double_clicked: bool
-    /// Resolved high-level `marrow.SlotAction` (`PickupAllMatching` on double-click).
+    /// Resolved high-level `marrow.SlotAction` (`PickupAllMatching` on double-click of an empty slot;
+    /// `PickupAll` on double-click of an occupied slot).
     pub action: marrow.SlotAction
 }
 
@@ -5679,8 +5680,15 @@ pub fn slot_ex(
         DoubleClickState.reset(mut ctx.double_click)
     }
 
+    // Emit PickupAllMatching only on an empty slot (matching vanilla after click 1 picks up
+    // the stack). On an occupied slot, keep the normal left-click PickupAll so a rapid
+    // place/merge/swap followed by pickup within 250 ms is never swallowed.
     let action: marrow.SlotAction = if double_clicked {
-        marrow.SlotAction.PickupAllMatching
+        if !occupied {
+            marrow.SlotAction.PickupAllMatching
+        } else {
+            marrow.SlotAction.PickupAll
+        }
     } else if clicked {
         if shift_clicked {
             marrow.SlotAction.QuickMove

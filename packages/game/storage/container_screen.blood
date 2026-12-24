@@ -49,6 +49,9 @@ pub const QUICK_CRAFT_END_CLONE: i32 = 10i32
 /// Maximum number of craft batches filled by `TransferMode.CraftStack` (`Shift` + click).
 pub const TRANSFER_CRAFT_STACK_CAP: u32 = 64u32
 
+/// Sentinel 32-bit metadata ID marking an opaque, un-internable stack that must never merge.
+pub const META_ID_INVALID: u32 = 0xFFFF_FFFFu32
+
 priv const CS_I32_MAX: i32 = 0x7FFF_FFFFi32
 priv const CS_U32_MAX: u32 = 0xFFFF_FFFFu32
 priv const CS_U32_MASK_U64: u64 = 0xFFFF_FFFFu64
@@ -469,8 +472,12 @@ pub fn slot_stack_from_mirror(slot: MirrorSlot) -> SlotStack {
     SlotStack.new(slot.item_key, slot.amount, slot.max_stack, (slot.meta_hash & CS_U32_MASK_U64).to_u32())
 }
 
-/// Returns `true` when `a` and `b` are both non-empty and match on both `item_hash` and `meta_id`.
+/// Returns `true` when `a` and `b` are both non-empty, neither carries `META_ID_INVALID`,
+/// and both match on `item_hash` and `meta_id`.
 pub fn SlotStack.can_merge(a: SlotStack, b: SlotStack) -> bool {
+    if a.meta_id == META_ID_INVALID || b.meta_id == META_ID_INVALID {
+        return false
+    }
     mirror_slot_can_stack(slot_stack_to_mirror(a), slot_stack_to_mirror(b))
 }
 
@@ -965,6 +972,11 @@ priv fn cs_restore_max_after_single(
     let slot_max: i32 = SlotStack.effective_max(orig_slot)
     let carried_max: i32 = SlotStack.effective_max(orig_carried)
     let both_same: bool = SlotStack.can_merge(orig_slot, orig_carried)
+    if !SlotStack.is_empty(orig_slot) && !SlotStack.is_empty(orig_carried) && !both_same {
+        // Non-mergeable occupied pickup (including two distinct META_ID_INVALID stacks of the
+        // same item_hash) always swaps slot and carried, so preserve each stack's own max_stack.
+        return if is_slot_side { cs_with_max(next_raw, carried_max) } else { cs_with_max(next_raw, slot_max) }
+    }
     if is_slot_side {
         if !SlotStack.is_empty(orig_slot) && next_raw.item_hash == orig_slot.item_hash && next_raw.meta_id == orig_slot.meta_id {
             if both_same && next_raw.count > orig_slot.count {
@@ -1157,15 +1169,21 @@ priv fn cs_apply_single_via_pim(
         }
         let next_slot: SlotStack = cs_restore_max_after_single(slot_stack_from_mirror(extra[0]), orig_slot, orig_carried, true)
         let next_carried: SlotStack = cs_restore_max_after_single(slot_stack_from_mirror(inv.carried), orig_slot, orig_carried, false)
-        if next_slot != orig_slot {
+        let slot_changed: bool = next_slot != orig_slot
+        let cur_carried_changed: bool = next_carried != orig_carried
+        let thrown_stack: SlotStack = slot_stack_from_mirror(out.thrown)
+        if !slot_changed && !cur_carried_changed && SlotStack.is_empty(thrown_stack) {
+            return false
+        }
+        if slot_changed {
             s.slots[idx] = next_slot
             cs_mark_dirty(mut s, idx.to_u16(), mut dirty_count)
         }
-        if next_carried != orig_carried {
+        if cur_carried_changed {
             s.carried = next_carried
             carried_changed = true
         }
-        cs_push_dropped(mut s, slot_stack_from_mirror(out.thrown), mut dropped_out)
+        cs_push_dropped(mut s, thrown_stack, mut dropped_out)
         return true
     }
 
@@ -1398,7 +1416,10 @@ priv fn cs_apply_pickup_all(
         return false
     }
     let carried: SlotStack = cs_norm_stack(s.carried)
-    if SlotStack.is_empty(carried) || carried.count >= SlotStack.effective_max(carried) {
+    if SlotStack.is_empty(carried)
+        || carried.meta_id == META_ID_INVALID
+        || carried.count >= SlotStack.effective_max(carried)
+    {
         return false
     }
     if !SlotStack.is_empty(s.slots[clicked_idx]) {

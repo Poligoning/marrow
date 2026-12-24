@@ -1,0 +1,2246 @@
+namespace storage
+
+// Pure-Blood item conservation oracle, `id28` key canonicalizer, deterministic
+// per-episode `SplitMix64` seeding, 3-pass Zeller `ddmin` shrinker, and
+// `ContainerSession` randomized conservation fuzzer.
+//
+// Shared by `storage` tests, `marrow prop`, and `marrow fuzz`. Zero capabilities
+// and zero scalar-weight shortcuts: every `(item_hash, meta_id)` pair is tracked
+// as an exact `i64` count, and per-item totals are compared with 128-bit unsigned
+// gain/loss accumulators so `i64` extremes never overflow or cancel across items.
+
+/// Default deterministic root seed (`0x6D61_7272_6F77`, ASCII `"marrow"`).
+pub const DEFAULT_FUZZ_SEED: u64 = prim.CANONICAL_SEED
+
+/// Default probe cap for `DdminState` and `EpisodeShrinker` (`0` means unlimited).
+pub const DEFAULT_SHRINK_MAX_PROBES: u64 = 2048u64
+
+priv const CONS_EPISODE_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15u64
+priv const CONS_ID28_MASK: u64 = 0x0FFF_FFFFu64
+priv const CONS_I64_MIN_ABS: u64 = 0x8000_0000_0000_0000u64
+
+priv const DDMIN_PHASE_COMPLEMENTS: u8 = 0u8
+priv const DDMIN_PHASE_SUBSETS: u8 = 1u8
+priv const DDMIN_PHASE_EMPTY: u8 = 2u8
+priv const DDMIN_PHASE_DONE: u8 = 3u8
+
+priv const FAULT_BIT_WHOLE: u8 = 0xFFu8
+priv const FAULT_PENDING_NONE: u8 = 0u8
+priv const FAULT_PENDING_CLEAR_ALL: u8 = 1u8
+priv const FAULT_PENDING_ONE: u8 = 2u8
+
+// ---------------------------------------------------------------------------
+// Deterministic SplitMix64 helpers (backed by `prim.SplitMix64`)
+// ---------------------------------------------------------------------------
+
+/// Creates a deterministic `prim.SplitMix64` generator initialized with `seed`.
+@budget(max_heap_allocs: 0)
+pub fn fuzz_rng(seed: u64) -> prim.SplitMix64 {
+    prim.SplitMix64.new(seed)
+}
+
+/// Derives an independent deterministic per-episode seed via `prim.SplitMix64`:
+/// `splitmix64(root_seed ^ (episode_idx * 0x9E37_79B9_7F4A_7C15))`.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn episode_seed(root_seed: u64, episode_idx: u64) -> u64 {
+    let mixed: u64 = root_seed ^ (episode_idx * CONS_EPISODE_GAMMA)
+    let r: prim.SplitMix64 = prim.SplitMix64.new(mixed)
+    r.next_u64()
+}
+
+// ---------------------------------------------------------------------------
+// Violation classification & exact MassLedger
+// ---------------------------------------------------------------------------
+
+/// Conservation and fuzzer violation classification.
+///
+/// `MassLedger` and stack-bound checks produce `Ok`, `Dupe`, `Void`, `MetaLoss`,
+/// and `OverMaxStack`. The remaining variants let `EpisodeShrinker` and
+/// `marrow fuzz` share one canonical enum across black-box `.clot` runs.
+@derive(Copy, Eq)
+pub enum ViolationKind {
+    /// All checked conservation and stack-bound invariants held.
+    Ok,
+    /// At least one `item_hash` increased in total count (or ledger arithmetic overflowed).
+    Dupe,
+    /// No `item_hash` increased, and at least one `item_hash` decreased in total count (or went negative).
+    Void,
+    /// Every `item_hash` kept its total count (or stayed within `start` in `check_le`), but `meta_id` shifted or opaque stacks merged.
+    MetaLoss,
+    /// A real slot or carried stack exceeded its effective `max_stack` or slot override.
+    OverMaxStack,
+    /// A broken block's own drop did not match its `OUT_SUPPRESS_VANILLA_DROPS` contract.
+    SelfDropMismatch,
+    /// A stateful retain-on-break container held items that could not be drained automatically.
+    RetainedUnrecovered,
+    /// The target mod trapped or was quarantined during the episode.
+    Trap,
+    /// The episode exceeded its execution time budget.
+    Timeout,
+}
+
+/// Returns `true` when `kind` is `ViolationKind.Ok`.
+@budget(max_heap_allocs: 0)
+pub fn ViolationKind.is_ok(kind: ViolationKind) -> bool {
+    kind == .Ok
+}
+
+/// Returns the canonical lowercase snake_case tag for `kind` (matching `marrow fuzz --json`).
+pub fn ViolationKind.as_str(kind: ViolationKind) -> str {
+    match kind {
+        .Ok => "ok",
+        .Dupe => "dupe",
+        .Void => "void",
+        .MetaLoss => "meta_loss",
+        .OverMaxStack => "over_max_stack",
+        .SelfDropMismatch => "self_drop_mismatch",
+        .RetainedUnrecovered => "retained_unrecovered",
+        .Trap => "trap",
+        .Timeout => "timeout",
+    }
+}
+
+/// Exact multiset identity key: canonical 64-bit item hash paired with 32-bit metadata ID.
+@derive(Copy, Eq)
+pub struct MassKey {
+    /// Canonical 64-bit item hash (`XXH64` of `ns:path`, or canonicalized key).
+    pub item_hash: u64
+    /// 32-bit metadata or component ID (`0` for plain, `META_ID_INVALID` for opaque stacks).
+    pub meta_id: u32
+}
+
+/// One non-zero `(item_hash, meta_id) -> count` entry inside a sorted `MassLedger`.
+@derive(Copy, Eq)
+pub struct MassEntry {
+    /// Canonical 64-bit item hash.
+    pub item_hash: u64
+    /// 32-bit metadata or component ID.
+    pub meta_id: u32
+    /// Exact signed item count (always non-zero inside a normalized `MassLedger`).
+    pub count: i64
+}
+
+/// One per-`(item_hash, meta_id)` discrepancy between an expected and actual `MassLedger`
+/// (or between a stack's allowed cap and observed count for `OverMaxStack`).
+@derive(Copy, Eq)
+pub struct MassDelta {
+    /// Canonical 64-bit item hash.
+    pub item_hash: u64
+    /// 32-bit metadata or component ID.
+    pub meta_id: u32
+    /// Expected baseline count (or effective `max_stack` cap for `OverMaxStack`).
+    pub expected: i64
+    /// Observed actual count.
+    pub actual: i64
+}
+
+/// Result of a `MassLedger` or stack-bound conservation check.
+pub struct ConservationReport {
+    /// Primary violation classification (`ViolationKind.Ok` when clean).
+    pub kind: ViolationKind
+    /// Sorted per-`(item_hash, meta_id)` discrepancies explaining `kind`.
+    pub deltas: Vec<MassDelta>
+}
+
+/// Returns a clean `ConservationReport` with `ViolationKind.Ok` and no deltas.
+pub fn ConservationReport.ok() -> ConservationReport {
+    ConservationReport { kind: .Ok, deltas: Vec.new<MassDelta>() }
+}
+
+/// Returns `true` when `report.kind` is `ViolationKind.Ok`.
+@budget(max_heap_allocs: 0)
+pub fn ConservationReport.is_ok(report: ConservationReport) -> bool {
+    report.kind == .Ok
+}
+
+/// Exact `(canonical_item_hash, meta_id) -> i64` multiset stored sorted in ascending key order.
+///
+/// Zero-count entries are pruned on mutation so equal multisets always have identical `entries`.
+/// Signed `i64` overflow saturates and sets `overflowed = true` so checks fail closed as `Dupe`.
+pub struct MassLedger {
+    /// Non-zero entries sorted strictly ascending by `(item_hash, meta_id)`.
+    pub entries: Vec<MassEntry>
+    /// `true` if any `add` or `sub` overflowed `i64` and saturated.
+    pub overflowed: bool
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cons_key_cmp(ah: u64, am: u32, bh: u64, bm: u32) -> i32 {
+    if ah < bh {
+        return -1i32
+    }
+    if ah > bh {
+        return 1i32
+    }
+    if am < bm {
+        return -1i32
+    }
+    if am > bm {
+        return 1i32
+    }
+    0i32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cons_ledger_find(entries: [MassEntry], item_hash: u64, meta_id: u32) -> (bool, u64) {
+    let lo: u64 = 0u64
+    let hi: u64 = entries.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let e: MassEntry = entries[mid]
+        let c: i32 = cons_key_cmp(e.item_hash, e.meta_id, item_hash, meta_id)
+        if c < 0i32 {
+            lo = mid + 1u64
+        } else if c > 0i32 {
+            hi = mid
+        } else {
+            return (true, mid)
+        }
+    }
+    (false, lo)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cons_checked_add_i64(a: i64, b: i64) -> (i64, bool) {
+    if b > 0i64 && a > resource.I64_MAX - b {
+        return (resource.I64_MAX, true)
+    }
+    if b < 0i64 && a < resource.I64_MIN - b {
+        return (resource.I64_MIN, true)
+    }
+    (a + b, false)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cons_checked_sub_i64(a: i64, b: i64) -> (i64, bool) {
+    if b > 0i64 && a < resource.I64_MIN + b {
+        return (resource.I64_MIN, true)
+    }
+    if b < 0i64 && a > resource.I64_MAX + b {
+        return (resource.I64_MAX, true)
+    }
+    (a - b, false)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cons_abs_neg_i64(v: i64) -> u64 {
+    if v == resource.I64_MIN {
+        CONS_I64_MIN_ABS
+    } else {
+        (0i64 - v).to_u64()
+    }
+}
+
+// Exact unsigned distance `hi_val - lo_val` assuming `hi_val >= lo_val`, overflow-free for all `i64`.
+@budget(max_heap_allocs: 0)
+priv fn cons_u64_dist(hi_val: i64, lo_val: i64) -> u64 {
+    if hi_val <= lo_val {
+        return 0u64
+    }
+    if lo_val >= 0i64 {
+        return (hi_val - lo_val).to_u64()
+    }
+    let neg_lo: u64 = cons_abs_neg_i64(lo_val)
+    if hi_val >= 0i64 {
+        hi_val.to_u64() + neg_lo
+    } else {
+        neg_lo - cons_abs_neg_i64(hi_val)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cons_u128_add(mut hi: u64, mut lo: u64, add: u64) {
+    let next_lo: u64 = std.u64.wrapping_add(lo, add)
+    if next_lo < lo {
+        hi = std.u64.wrapping_add(hi, 1u64)
+    }
+    lo = next_lo
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cons_u128_cmp(ah: u64, al: u64, bh: u64, bl: u64) -> i32 {
+    if ah < bh {
+        return -1i32
+    }
+    if ah > bh {
+        return 1i32
+    }
+    if al < bl {
+        return -1i32
+    }
+    if al > bl {
+        return 1i32
+    }
+    0i32
+}
+
+priv fn cons_ledger_insert_at(mut entries: Vec<MassEntry>, pos: u64, entry: MassEntry) {
+    let n: u64 = entries.len()
+    entries.push(entry)
+    let i: u64 = n
+    while i > pos {
+        entries[i] = entries[i - 1u64]
+        i -= 1u64
+    }
+    entries[pos] = entry
+}
+
+priv fn cons_ledger_remove_at(mut entries: Vec<MassEntry>, pos: u64) {
+    let n: u64 = entries.len()
+    if pos >= n {
+        return
+    }
+    let i: u64 = pos
+    while i + 1u64 < n {
+        entries[i] = entries[i + 1u64]
+        i += 1u64
+    }
+    let _ = entries.pop() catch { NotFound { .. } => MassEntry { item_hash: 0u64, meta_id: 0u32, count: 0i64 } }
+}
+
+priv fn cons_ledger_apply(mut l: MassLedger, item_hash: u64, meta_id: u32, amount: i64, is_sub: bool) {
+    if item_hash == 0u64 || amount == 0i64 {
+        return
+    }
+    let (found, pos): (bool, u64) = cons_ledger_find(l.entries.view_of(), item_hash, meta_id)
+    let cur: i64 = if found { l.entries[pos].count } else { 0i64 }
+    let (next, ov): (i64, bool) = if is_sub {
+        cons_checked_sub_i64(cur, amount)
+    } else {
+        cons_checked_add_i64(cur, amount)
+    }
+    if ov {
+        l.overflowed = true
+    }
+    if next == 0i64 {
+        if found {
+            cons_ledger_remove_at(mut l.entries, pos)
+        }
+        return
+    }
+    if found {
+        l.entries[pos].count = next
+    } else {
+        cons_ledger_insert_at(mut l.entries, pos, MassEntry { item_hash, meta_id, count: next })
+    }
+}
+
+/// Creates an empty `MassLedger`.
+pub fn MassLedger.new() -> MassLedger {
+    MassLedger { entries: Vec.new<MassEntry>(), overflowed: false }
+}
+
+/// Creates an empty `MassLedger` pre-allocated for `cap` distinct `(item_hash, meta_id)` keys.
+pub fn MassLedger.with_capacity(cap: u64) -> MassLedger {
+    MassLedger { entries: Vec.with_capacity<MassEntry>(cap), overflowed: false }
+}
+
+/// Removes all entries and resets `overflowed` to `false` while keeping allocated capacity.
+@budget(max_heap_allocs: 0)
+pub fn MassLedger.clear(mut l: MassLedger) {
+    l.entries.clear()
+    l.overflowed = false
+}
+
+/// Returns the number of distinct non-zero `(item_hash, meta_id)` keys in `l`.
+@budget(max_heap_allocs: 0)
+pub fn MassLedger.len(l: MassLedger) -> u64 {
+    l.entries.len()
+}
+
+/// Returns `true` when `l` holds no non-zero entries.
+@budget(max_heap_allocs: 0)
+pub fn MassLedger.is_empty(l: MassLedger) -> bool {
+    l.entries.len() == 0u64
+}
+
+/// Returns an independent copy of `l`.
+pub fn MassLedger.clone_ledger(l: MassLedger) -> MassLedger {
+    let out: Vec<MassEntry> = Vec.with_capacity<MassEntry>(l.entries.len())
+    let i: u64 = 0u64
+    while i < l.entries.len() {
+        out.push(l.entries[i])
+        i += 1u64
+    }
+    MassLedger { entries: move out, overflowed: l.overflowed }
+}
+
+/// Returns the exact count recorded for `(item_hash, meta_id)`, or `0` when absent.
+@budget(max_heap_allocs: 0)
+pub fn MassLedger.get(l: MassLedger, item_hash: u64, meta_id: u32) -> i64 {
+    if item_hash == 0u64 {
+        return 0i64
+    }
+    let (found, pos): (bool, u64) = cons_ledger_find(l.entries.view_of(), item_hash, meta_id)
+    if found { l.entries[pos].count } else { 0i64 }
+}
+
+/// Returns the saturating sum across all `meta_id` variants of `item_hash` in `l`.
+@budget(max_heap_allocs: 0)
+pub fn MassLedger.total_for_item(l: MassLedger, item_hash: u64) -> i64 {
+    if item_hash == 0u64 {
+        return 0i64
+    }
+    let (_, start): (bool, u64) = cons_ledger_find(l.entries.view_of(), item_hash, 0u32)
+    let acc: i64 = 0i64
+    let i: u64 = start
+    while i < l.entries.len() && l.entries[i].item_hash == item_hash {
+        let (next, _): (i64, bool) = cons_checked_add_i64(acc, l.entries[i].count)
+        acc = next
+        i += 1u64
+    }
+    acc
+}
+
+/// Adds signed `amount` to `(item_hash, meta_id)`. Ignores `item_hash == 0` and `amount == 0`.
+pub fn MassLedger.add(mut l: MassLedger, item_hash: u64, meta_id: u32, amount: i64) {
+    cons_ledger_apply(mut l, item_hash, meta_id, amount, false)
+}
+
+/// Subtracts signed `amount` from `(item_hash, meta_id)`. Ignores `item_hash == 0` and `amount == 0`.
+pub fn MassLedger.sub(mut l: MassLedger, item_hash: u64, meta_id: u32, amount: i64) {
+    cons_ledger_apply(mut l, item_hash, meta_id, amount, true)
+}
+
+/// Adds a `SlotStack` when non-empty.
+pub fn MassLedger.add_stack(mut l: MassLedger, stack: SlotStack) {
+    if !SlotStack.is_empty(stack) {
+        MassLedger.add(mut l, stack.item_hash, stack.meta_id, stack.count.to_i64())
+    }
+}
+
+/// Subtracts a `SlotStack` when non-empty.
+pub fn MassLedger.sub_stack(mut l: MassLedger, stack: SlotStack) {
+    if !SlotStack.is_empty(stack) {
+        MassLedger.sub(mut l, stack.item_hash, stack.meta_id, stack.count.to_i64())
+    }
+}
+
+/// Resolves `raw_key_bits` via `canon`, adds `amount` when non-empty and valid, and returns the
+/// resolved `CanonicalItem` (so callers can inspect `ambiguous` or `status`).
+pub fn MassLedger.add_canonical(
+    mut l: MassLedger,
+    canon: Id28Canonicalizer,
+    raw_key_bits: u64,
+    explicit_meta_id: u32,
+    amount: i64,
+) -> CanonicalItem {
+    let item: CanonicalItem = Id28Canonicalizer.resolve(canon, raw_key_bits, explicit_meta_id)
+    if item.item_hash != 0u64 && amount != 0i64 {
+        MassLedger.add(mut l, item.item_hash, item.meta_id, amount)
+    }
+    item
+}
+
+/// Builds a `MassLedger` summing every real (non-`GhostFilter`) slot in `s.slots`,
+/// plus `s.carried` and `s.dropped_items`.
+pub fn MassLedger.from_session(s: ContainerSession) -> MassLedger {
+    let l: MassLedger = MassLedger.with_capacity(16u64)
+    let i: u64 = 0u64
+    while i < s.slots.len() {
+        let is_ghost: bool = i < s.defs.len() && s.defs[i].kind == .GhostFilter
+        if !is_ghost {
+            MassLedger.add_stack(mut l, s.slots[i])
+        }
+        i += 1u64
+    }
+    MassLedger.add_stack(mut l, s.carried)
+    let d: u64 = 0u64
+    while d < s.dropped_items.len() {
+        MassLedger.add_stack(mut l, s.dropped_items[d])
+        d += 1u64
+    }
+    l
+}
+
+/// Builds a `MassLedger` summing only items outside machine slots in `s`:
+/// player inventory/armor/offhand slots, `s.carried`, and `s.dropped_items`.
+pub fn MassLedger.from_session_outside(s: ContainerSession) -> MassLedger {
+    let l: MassLedger = MassLedger.with_capacity(16u64)
+    let i: u64 = 0u64
+    while i < s.slots.len() && i < s.defs.len() {
+        let k: SlotKind = s.defs[i].kind
+        if k == .PlayerHotbar || k == .PlayerMain || k == .PlayerArmor || k == .PlayerOffhand {
+            MassLedger.add_stack(mut l, s.slots[i])
+        }
+        i += 1u64
+    }
+    MassLedger.add_stack(mut l, s.carried)
+    let d: u64 = 0u64
+    while d < s.dropped_items.len() {
+        MassLedger.add_stack(mut l, s.dropped_items[d])
+        d += 1u64
+    }
+    l
+}
+
+/// Returns every `(item_hash, meta_id)` where `expected` and `actual` differ, sorted ascending.
+pub fn MassLedger.diff(expected: MassLedger, actual: MassLedger) -> Vec<MassDelta> {
+    let out: Vec<MassDelta> = Vec.new<MassDelta>()
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    let na: u64 = expected.entries.len()
+    let nb: u64 = actual.entries.len()
+    while i < na && j < nb {
+        let ea: MassEntry = expected.entries[i]
+        let eb: MassEntry = actual.entries[j]
+        let c: i32 = cons_key_cmp(ea.item_hash, ea.meta_id, eb.item_hash, eb.meta_id)
+        if c < 0i32 {
+            out.push(MassDelta { item_hash: ea.item_hash, meta_id: ea.meta_id, expected: ea.count, actual: 0i64 })
+            i += 1u64
+        } else if c > 0i32 {
+            out.push(MassDelta { item_hash: eb.item_hash, meta_id: eb.meta_id, expected: 0i64, actual: eb.count })
+            j += 1u64
+        } else {
+            if ea.count != eb.count {
+                out.push(MassDelta { item_hash: ea.item_hash, meta_id: ea.meta_id, expected: ea.count, actual: eb.count })
+            }
+            i += 1u64
+            j += 1u64
+        }
+    }
+    while i < na {
+        let ea: MassEntry = expected.entries[i]
+        out.push(MassDelta { item_hash: ea.item_hash, meta_id: ea.meta_id, expected: ea.count, actual: 0i64 })
+        i += 1u64
+    }
+    while j < nb {
+        let eb: MassEntry = actual.entries[j]
+        out.push(MassDelta { item_hash: eb.item_hash, meta_id: eb.meta_id, expected: 0i64, actual: eb.count })
+        j += 1u64
+    }
+    out
+}
+
+/// Checks the mid-episode invariant `actual[k] <= expected[k]` (e.g. `outside <= start`).
+///
+/// Classifies any per-`item_hash` total gain (or overflow) as `Dupe`, any per-`meta_id`
+/// excess whose `item_hash` total stays `<= expected` as `MetaLoss`, and any negative
+/// `actual[k]` as `Void`. `deltas` contains only entries belonging to violating `item_hash`es.
+pub fn MassLedger.check_le(expected: MassLedger, actual: MassLedger) -> ConservationReport {
+    let all: Vec<MassDelta> = MassLedger.diff(expected, actual)
+    if expected.overflowed || actual.overflowed {
+        return ConservationReport { kind: .Dupe, deltas: move all }
+    }
+    let bad: Vec<MassDelta> = Vec.new<MassDelta>()
+    let has_dupe: bool = false
+    let has_meta_loss: bool = false
+    let has_neg: bool = false
+    let i: u64 = 0u64
+    let n: u64 = all.len()
+    while i < n {
+        let ih: u64 = all[i].item_hash
+        let g_hi: u64 = 0u64
+        let g_lo: u64 = 0u64
+        let l_hi: u64 = 0u64
+        let l_lo: u64 = 0u64
+        let grp_excess: bool = false
+        let grp_neg: bool = false
+        let j: u64 = i
+        while j < n && all[j].item_hash == ih {
+            let d: MassDelta = all[j]
+            if d.actual > d.expected {
+                grp_excess = true
+                cons_u128_add(mut g_hi, mut g_lo, cons_u64_dist(d.actual, d.expected))
+            } else if d.expected > d.actual {
+                cons_u128_add(mut l_hi, mut l_lo, cons_u64_dist(d.expected, d.actual))
+            }
+            if d.actual < 0i64 {
+                grp_neg = true
+            }
+            j += 1u64
+        }
+        if grp_excess || grp_neg {
+            if grp_excess {
+                if cons_u128_cmp(g_hi, g_lo, l_hi, l_lo) > 0i32 {
+                    has_dupe = true
+                } else {
+                    has_meta_loss = true
+                }
+            }
+            if grp_neg {
+                has_neg = true
+            }
+            let k: u64 = i
+            while k < j {
+                bad.push(all[k])
+                k += 1u64
+            }
+        }
+        i = j
+    }
+    let kind: ViolationKind = if has_dupe {
+        .Dupe
+    } else if has_meta_loss {
+        .MetaLoss
+    } else if has_neg {
+        .Void
+    } else {
+        .Ok
+    }
+    ConservationReport { kind, deltas: move bad }
+}
+
+/// Checks the end-of-episode invariant `actual[k] == expected[k]` for every `(item_hash, meta_id)`.
+///
+/// Priority across distinct `item_hash`es: `Dupe` (any `item_hash` gained total count, including
+/// cross-item transmutation, or overflow) > `Void` (any `item_hash` lost total count) >
+/// `MetaLoss` (every `item_hash` kept its exact total count, only `meta_id` shifted) > `Ok`.
+pub fn MassLedger.check_eq(expected: MassLedger, actual: MassLedger) -> ConservationReport {
+    let deltas: Vec<MassDelta> = MassLedger.diff(expected, actual)
+    if expected.overflowed || actual.overflowed {
+        return ConservationReport { kind: .Dupe, deltas: move deltas }
+    }
+    if deltas.len() == 0u64 {
+        return ConservationReport { kind: .Ok, deltas: move deltas }
+    }
+    let has_dupe: bool = false
+    let has_void: bool = false
+    let has_meta_loss: bool = false
+    let i: u64 = 0u64
+    let n: u64 = deltas.len()
+    while i < n {
+        let ih: u64 = deltas[i].item_hash
+        let g_hi: u64 = 0u64
+        let g_lo: u64 = 0u64
+        let l_hi: u64 = 0u64
+        let l_lo: u64 = 0u64
+        let j: u64 = i
+        while j < n && deltas[j].item_hash == ih {
+            let d: MassDelta = deltas[j]
+            if d.actual > d.expected {
+                cons_u128_add(mut g_hi, mut g_lo, cons_u64_dist(d.actual, d.expected))
+            } else if d.expected > d.actual {
+                cons_u128_add(mut l_hi, mut l_lo, cons_u64_dist(d.expected, d.actual))
+            }
+            j += 1u64
+        }
+        let cmp: i32 = cons_u128_cmp(g_hi, g_lo, l_hi, l_lo)
+        if cmp > 0i32 {
+            has_dupe = true
+        } else if cmp < 0i32 {
+            has_void = true
+        } else {
+            has_meta_loss = true
+        }
+        i = j
+    }
+    let kind: ViolationKind = if has_dupe {
+        .Dupe
+    } else if has_void {
+        .Void
+    } else if has_meta_loss {
+        .MetaLoss
+    } else {
+        .Ok
+    }
+    ConservationReport { kind, deltas: move deltas }
+}
+
+/// Checks whether a single stack `count` fits within `max_stack` (`<= 0` means `MIRROR_DEFAULT_MAX_STACK`).
+@budget(max_heap_allocs: 0)
+pub fn check_stack_bounds(count: i64, max_stack: i32) -> ViolationKind {
+    if count < 0i64 {
+        return .Void
+    }
+    let cap: i32 = if max_stack > 0i32 { max_stack } else { MIRROR_DEFAULT_MAX_STACK }
+    if count > cap.to_i64() {
+        .OverMaxStack
+    } else {
+        .Ok
+    }
+}
+
+/// Checks every real (non-`GhostFilter`) slot and `s.carried` in `s` against its effective
+/// `max_stack` and per-slot `max_stack_override`, returning `OverMaxStack` on any excess.
+pub fn check_session_stack_bounds(s: ContainerSession) -> ConservationReport {
+    let deltas: Vec<MassDelta> = Vec.new<MassDelta>()
+    let i: u64 = 0u64
+    while i < s.slots.len() {
+        let st: SlotStack = s.slots[i]
+        let is_ghost: bool = i < s.defs.len() && s.defs[i].kind == .GhostFilter
+        if !is_ghost && !SlotStack.is_empty(st) {
+            let eff: i32 = SlotStack.effective_max(st)
+            let cap: i32 = if i < s.defs.len() && s.defs[i].max_stack_override > 0i32 && s.defs[i].max_stack_override < eff {
+                s.defs[i].max_stack_override
+            } else {
+                eff
+            }
+            if st.count > cap {
+                deltas.push(MassDelta {
+                    item_hash: st.item_hash,
+                    meta_id: st.meta_id,
+                    expected: cap.to_i64(),
+                    actual: st.count.to_i64(),
+                })
+            }
+        }
+        i += 1u64
+    }
+    if !SlotStack.is_empty(s.carried) {
+        let cap: i32 = SlotStack.effective_max(s.carried)
+        if s.carried.count > cap {
+            deltas.push(MassDelta {
+                item_hash: s.carried.item_hash,
+                meta_id: s.carried.meta_id,
+                expected: cap.to_i64(),
+                actual: s.carried.count.to_i64(),
+            })
+        }
+    }
+    if deltas.len() > 0u64 {
+        ConservationReport { kind: .OverMaxStack, deltas: move deltas }
+    } else {
+        ConservationReport { kind: .Ok, deltas: move deltas }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `id28` canonicalizer (raw 64-bit XXH64 + folded ResourceKey, collision-safe)
+// ---------------------------------------------------------------------------
+
+/// Folds a full 64-bit item hash into the canonical non-zero 28-bit ID (`1..=0x0FFF_FFFF`),
+/// matching `content.canonical_fold_id28` and `HostCoreRuntime.foldResourceId28`.
+@budget(max_heap_allocs: 0)
+pub fn fold_id28(item_hash: u64) -> u32 {
+    let raw: u32 = ((item_hash ^ (item_hash >> 28u64)) & CONS_ID28_MASK).to_u32()
+    if raw == 0u32 { 1u32 } else { raw }
+}
+
+/// Packs a full 64-bit item hash and 32-bit `meta_id` into a folded `ResourceKind.Item` `ResourceKey`.
+@budget(max_heap_allocs: 0)
+pub fn pack_folded_item_key(item_hash: u64, meta_id: u32) -> resource.ResourceKey {
+    if item_hash == 0u64 {
+        return resource.key_empty()
+    }
+    resource.key_new(resource.ResourceKind.Item, fold_id28(item_hash), meta_id)
+}
+
+/// Classification produced by `Id28Canonicalizer.resolve`.
+@derive(Copy, Eq)
+pub enum CanonicalStatus {
+    /// Empty sentinel (`raw_key_bits == 0`).
+    Empty,
+    /// Matched a registered full 64-bit `XXH64` item hash directly (always unambiguous).
+    ExactHash,
+    /// Decoded a folded item `ResourceKey` to a single unique registered 64-bit hash.
+    FoldedUnique,
+    /// Decoded a folded item `ResourceKey` whose `id28` collides across 2+ registered 64-bit hashes.
+    FoldedAmbiguous,
+    /// Decoded a folded item `ResourceKey` through the registered `def_id` fallback table.
+    FoldedDefId,
+    /// Folded item `ResourceKey` (`kind == 0`, `id28 != 0`) with no registered match.
+    FoldedUnknown,
+    /// Unregistered non-zero 64-bit key with top nibble `!= 0` (kept verbatim as a raw hash).
+    RawUnknown,
+    /// Malformed folded item key (`kind == 0`, `id28 == 0`, non-zero low bits).
+    Invalid,
+}
+
+/// Resolved identity returned by `Id28Canonicalizer.resolve`.
+@derive(Copy, Eq)
+pub struct CanonicalItem {
+    /// Resolution path taken for the input key.
+    pub status: CanonicalStatus
+    /// Canonical 64-bit item hash (`id28 << 32` when `FoldedAmbiguous`/`FoldedUnknown`; `0` when `Empty`/`Invalid`).
+    pub item_hash: u64
+    /// Resolved 32-bit metadata ID.
+    pub meta_id: u32
+    /// Folded 28-bit ID (`0` when `Empty` or `Invalid`).
+    pub id28: u32
+    /// `true` when a folded `id28` matched two or more distinct registered 64-bit hashes.
+    pub ambiguous: bool
+}
+
+/// Collision-safe index mapping both raw 64-bit `XXH64` item hashes and folded
+/// `(kind << 60) | (id28 << 32) | meta_id` `ResourceKey`s to canonical `(item_hash, meta_id)`.
+///
+/// Exact 64-bit matches are always checked first so two `id28`-colliding items (and raw hashes
+/// whose top nibble happens to be `0`) stay distinct. When a folded `ResourceKey` hits a
+/// colliding `id28`, `resolve` reports `FoldedAmbiguous` with `ambiguous = true` and returns
+/// the base key `id28 << 32` instead of silently guessing either colliding item.
+pub struct Id28Canonicalizer {
+    priv known_hashes: Vec<u64>
+    priv by_id28: Vec<(u32, u64, bool)>
+    priv by_def_id: Vec<(u32, u64)>
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cons_find_u64(xs: [u64], target: u64) -> (bool, u64) {
+    let lo: u64 = 0u64
+    let hi: u64 = xs.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        if xs[mid] < target {
+            lo = mid + 1u64
+        } else if xs[mid] > target {
+            hi = mid
+        } else {
+            return (true, mid)
+        }
+    }
+    (false, lo)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cons_find_id28(xs: [(u32, u64, bool)], target: u32) -> (bool, u64) {
+    let lo: u64 = 0u64
+    let hi: u64 = xs.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let (k, _, _): (u32, u64, bool) = xs[mid]
+        if k < target {
+            lo = mid + 1u64
+        } else if k > target {
+            hi = mid
+        } else {
+            return (true, mid)
+        }
+    }
+    (false, lo)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cons_find_def_id(xs: [(u32, u64)], target: u32) -> (bool, u64) {
+    let lo: u64 = 0u64
+    let hi: u64 = xs.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let (k, _): (u32, u64) = xs[mid]
+        if k < target {
+            lo = mid + 1u64
+        } else if k > target {
+            hi = mid
+        } else {
+            return (true, mid)
+        }
+    }
+    (false, lo)
+}
+
+/// Creates an empty `Id28Canonicalizer`.
+pub fn Id28Canonicalizer.new() -> Id28Canonicalizer {
+    Id28Canonicalizer {
+        known_hashes: Vec.new<u64>(),
+        by_id28: Vec.new<(u32, u64, bool)>(),
+        by_def_id: Vec.new<(u32, u64)>(),
+    }
+}
+
+/// Returns the number of distinct registered 64-bit item hashes.
+@budget(max_heap_allocs: 0)
+pub fn Id28Canonicalizer.len(c: Id28Canonicalizer) -> u64 {
+    c.known_hashes.len()
+}
+
+/// Registers a canonical 64-bit item hash. Returns `true` when its `id28` remains unique,
+/// or `false` when `item_hash == 0` or its `id28` collides with another registered hash.
+pub fn Id28Canonicalizer.register(mut c: Id28Canonicalizer, item_hash: u64) -> bool {
+    if item_hash == 0u64 {
+        return false
+    }
+    let id28: u32 = fold_id28(item_hash)
+    let (h_found, h_pos): (bool, u64) = cons_find_u64(c.known_hashes.view_of(), item_hash)
+    if !h_found {
+        let n: u64 = c.known_hashes.len()
+        c.known_hashes.push(item_hash)
+        let i: u64 = n
+        while i > h_pos {
+            c.known_hashes[i] = c.known_hashes[i - 1u64]
+            i -= 1u64
+        }
+        c.known_hashes[h_pos] = item_hash
+    }
+    let (i_found, i_pos): (bool, u64) = cons_find_id28(c.by_id28.view_of(), id28)
+    if !i_found {
+        let n: u64 = c.by_id28.len()
+        c.by_id28.push((id28, item_hash, false))
+        let i: u64 = n
+        while i > i_pos {
+            c.by_id28[i] = c.by_id28[i - 1u64]
+            i -= 1u64
+        }
+        c.by_id28[i_pos] = (id28, item_hash, false)
+        return true
+    }
+    let (k, first, collided): (u32, u64, bool) = c.by_id28[i_pos]
+    if collided {
+        return false
+    }
+    if first != item_hash {
+        c.by_id28[i_pos] = (k, first, true)
+        return false
+    }
+    true
+}
+
+/// Registers a `def_id -> item_hash` fallback mapping (and registers `item_hash` itself).
+/// Folded `id28` matches always take precedence over `def_id`, matching `Mc264Adapter`.
+pub fn Id28Canonicalizer.register_def_id(mut c: Id28Canonicalizer, def_id: u32, item_hash: u64) {
+    if item_hash == 0u64 || def_id == 0u32 {
+        return
+    }
+    let _: bool = Id28Canonicalizer.register(mut c, item_hash)
+    let (found, pos): (bool, u64) = cons_find_def_id(c.by_def_id.view_of(), def_id)
+    if found {
+        c.by_def_id[pos] = (def_id, item_hash)
+    } else {
+        let n: u64 = c.by_def_id.len()
+        c.by_def_id.push((def_id, item_hash))
+        let i: u64 = n
+        while i > pos {
+            c.by_def_id[i] = c.by_def_id[i - 1u64]
+            i -= 1u64
+        }
+        c.by_def_id[pos] = (def_id, item_hash)
+    }
+}
+
+/// Returns `true` when two or more distinct registered 64-bit hashes fold to `id28`.
+@budget(max_heap_allocs: 0)
+pub fn Id28Canonicalizer.has_collision(c: Id28Canonicalizer, id28: u32) -> bool {
+    let (found, pos): (bool, u64) = cons_find_id28(c.by_id28.view_of(), id28)
+    if !found {
+        return false
+    }
+    let (_, _, collided): (u32, u64, bool) = c.by_id28[pos]
+    collided
+}
+
+/// Returns the number of distinct `id28` buckets with two or more registered 64-bit hashes.
+@budget(max_heap_allocs: 0)
+pub fn Id28Canonicalizer.collision_count(c: Id28Canonicalizer) -> u64 {
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < c.by_id28.len() {
+        let (_, _, collided): (u32, u64, bool) = c.by_id28[i]
+        if collided {
+            count += 1u64
+        }
+        i += 1u64
+    }
+    count
+}
+
+/// Returns all registered 64-bit hashes that fold to `id28`, sorted ascending.
+pub fn Id28Canonicalizer.candidates(c: Id28Canonicalizer, id28: u32) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new<u64>()
+    let i: u64 = 0u64
+    while i < c.known_hashes.len() {
+        let h: u64 = c.known_hashes[i]
+        if fold_id28(h) == id28 {
+            out.push(h)
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Resolves either a raw 64-bit `XXH64` item hash (using `explicit_meta_id`) or a folded
+/// `(kind << 60) | (id28 << 32) | meta_id` `ResourceKey` without allocating.
+@budget(max_heap_allocs: 0)
+pub fn Id28Canonicalizer.resolve(
+    c: Id28Canonicalizer,
+    raw_key_bits: u64,
+    explicit_meta_id: u32,
+) -> CanonicalItem {
+    if raw_key_bits == 0u64 {
+        return CanonicalItem { status: .Empty, item_hash: 0u64, meta_id: 0u32, id28: 0u32, ambiguous: false }
+    }
+    let (exact, _): (bool, u64) = cons_find_u64(c.known_hashes.view_of(), raw_key_bits)
+    if exact {
+        return CanonicalItem {
+            status: .ExactHash,
+            item_hash: raw_key_bits,
+            meta_id: explicit_meta_id,
+            id28: fold_id28(raw_key_bits),
+            ambiguous: false,
+        }
+    }
+    let rk: resource.ResourceKey = resource.key_from_bits(raw_key_bits)
+    let kind: u8 = resource.key_kind_raw(rk)
+    if kind == 0u8 {
+        let id28: u32 = resource.key_id(rk)
+        let packed_meta: u32 = resource.key_meta_hash(rk)
+        if id28 == 0u32 {
+            return CanonicalItem { status: .Invalid, item_hash: 0u64, meta_id: packed_meta, id28: 0u32, ambiguous: false }
+        }
+        let meta: u32 = if packed_meta == META_ID_INVALID || explicit_meta_id == META_ID_INVALID {
+            META_ID_INVALID
+        } else if packed_meta != 0u32 {
+            packed_meta
+        } else {
+            explicit_meta_id
+        }
+        let base_key: u64 = id28.to_u64() << 32u64
+        let (found, pos): (bool, u64) = cons_find_id28(c.by_id28.view_of(), id28)
+        if found {
+            let (_, full_hash, collided): (u32, u64, bool) = c.by_id28[pos]
+            if collided {
+                return CanonicalItem {
+                    status: .FoldedAmbiguous,
+                    item_hash: base_key,
+                    meta_id: meta,
+                    id28,
+                    ambiguous: true,
+                }
+            }
+            return CanonicalItem {
+                status: .FoldedUnique,
+                item_hash: full_hash,
+                meta_id: meta,
+                id28,
+                ambiguous: false,
+            }
+        }
+        let (d_found, d_pos): (bool, u64) = cons_find_def_id(c.by_def_id.view_of(), id28)
+        if d_found {
+            let (_, full_hash): (u32, u64) = c.by_def_id[d_pos]
+            return CanonicalItem {
+                status: .FoldedDefId,
+                item_hash: full_hash,
+                meta_id: meta,
+                id28,
+                ambiguous: false,
+            }
+        }
+        return CanonicalItem {
+            status: .FoldedUnknown,
+            item_hash: base_key,
+            meta_id: meta,
+            id28,
+            ambiguous: false,
+        }
+    }
+    CanonicalItem {
+        status: .RawUnknown,
+        item_hash: raw_key_bits,
+        meta_id: explicit_meta_id,
+        id28: fold_id28(raw_key_bits),
+        ambiguous: false,
+    }
+}
+
+/// Convenience wrapper for `Id28Canonicalizer.resolve(c, raw_key_bits, 0)`.
+@budget(max_heap_allocs: 0)
+pub fn Id28Canonicalizer.resolve_key(c: Id28Canonicalizer, raw_key_bits: u64) -> CanonicalItem {
+    Id28Canonicalizer.resolve(c, raw_key_bits, 0u32)
+}
+
+/// Convenience wrapper for resolving a `resource.ResourceKey` (no separate `explicit_meta_id`).
+@budget(max_heap_allocs: 0)
+pub fn Id28Canonicalizer.resolve_resource_key(c: Id28Canonicalizer, key: resource.ResourceKey) -> CanonicalItem {
+    Id28Canonicalizer.resolve(c, key.bits, 0u32)
+}
+
+// ---------------------------------------------------------------------------
+// Generic Zeller `ddmin` + 3-pass EpisodeShrinker (pull-based + pure wrappers)
+// ---------------------------------------------------------------------------
+
+priv fn cons_clone_u64s(xs: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity<u64>(xs.len())
+    let i: u64 = 0u64
+    while i < xs.len() {
+        out.push(xs[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn cons_iota(len: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity<u64>(len)
+    let i: u64 = 0u64
+    while i < len {
+        out.push(i)
+        i += 1u64
+    }
+    out
+}
+
+/// Pull-based Zeller `ddmin` state machine shrinking an ordered slice of `u64` indices
+/// to a 1-minimal failing subset without requiring closures or effect polymorphism.
+///
+/// Call `DdminState.next_candidate` in a loop and feed each probe outcome back via
+/// `DdminState.report`. Works cleanly with effectful, mutable, or subprocess harnesses.
+pub struct DdminState {
+    priv cur: Vec<u64>
+    priv n: u64
+    priv phase: u8
+    priv chunk_idx: u64
+    priv pending: Vec<u64>
+    priv has_pending: bool
+    priv pending_was_subset: bool
+    /// Total candidate probes emitted so far.
+    pub probes: u64
+    /// Maximum candidate probes to emit (`0` means unlimited).
+    pub max_probes: u64
+}
+
+/// Creates a `DdminState` over initial indices `0..len` (`max_probes == 0` for unlimited).
+pub fn DdminState.new(len: u64, max_probes: u64) -> DdminState {
+    let phase: u8 = if len == 0u64 {
+        DDMIN_PHASE_DONE
+    } else if len == 1u64 {
+        DDMIN_PHASE_EMPTY
+    } else {
+        DDMIN_PHASE_COMPLEMENTS
+    }
+    DdminState {
+        cur: cons_iota(len),
+        n: 2u64,
+        phase,
+        chunk_idx: 0u64,
+        pending: Vec.new<u64>(),
+        has_pending: false,
+        pending_was_subset: false,
+        probes: 0u64,
+        max_probes,
+    }
+}
+
+/// Creates a `DdminState` starting from an arbitrary ordered slice of indices.
+pub fn DdminState.from_indices(indices: [u64], max_probes: u64) -> DdminState {
+    let len: u64 = indices.len()
+    let phase: u8 = if len == 0u64 {
+        DDMIN_PHASE_DONE
+    } else if len == 1u64 {
+        DDMIN_PHASE_EMPTY
+    } else {
+        DDMIN_PHASE_COMPLEMENTS
+    }
+    DdminState {
+        cur: cons_clone_u64s(indices),
+        n: 2u64,
+        phase,
+        chunk_idx: 0u64,
+        pending: Vec.new<u64>(),
+        has_pending: false,
+        pending_was_subset: false,
+        probes: 0u64,
+        max_probes,
+    }
+}
+
+/// Returns a copy of the smallest failing index sequence accepted so far.
+pub fn DdminState.best(d: DdminState) -> Vec<u64> {
+    cons_clone_u64s(d.cur.view_of())
+}
+
+/// Returns `true` when `d` has finished shrinking or reached `max_probes`.
+@budget(max_heap_allocs: 0)
+pub fn DdminState.is_done(d: DdminState) -> bool {
+    d.phase == DDMIN_PHASE_DONE && !d.has_pending
+}
+
+/// Emits the next candidate index sequence to test, or `.None` when shrinking is complete.
+pub fn DdminState.next_candidate(mut d: DdminState) -> Option<Vec<u64>> {
+    if d.has_pending {
+        return .Some(cons_clone_u64s(d.pending.view_of()))
+    }
+    while true {
+        if d.phase == DDMIN_PHASE_DONE || (d.max_probes > 0u64 && d.probes >= d.max_probes) {
+            d.phase = DDMIN_PHASE_DONE
+            return .None
+        }
+        let len: u64 = d.cur.len()
+        if len == 0u64 {
+            d.phase = DDMIN_PHASE_DONE
+            return .None
+        }
+        if d.phase == DDMIN_PHASE_EMPTY {
+            d.pending = Vec.new<u64>()
+            d.has_pending = true
+            d.pending_was_subset = true
+            d.probes += 1u64
+            return .Some(Vec.new<u64>())
+        }
+        if d.n < 2u64 {
+            d.n = 2u64
+        }
+        if d.n > len {
+            d.n = len
+        }
+        if d.phase == DDMIN_PHASE_COMPLEMENTS {
+            if d.chunk_idx < d.n {
+                // Remove chunks from tail to head so trailing noise disappears first.
+                let ci: u64 = d.n - 1u64 - d.chunk_idx
+                let lo: u64 = (ci * len) / d.n
+                let hi: u64 = ((ci + 1u64) * len) / d.n
+                d.chunk_idx += 1u64
+                let cand: Vec<u64> = Vec.with_capacity<u64>(len - (hi - lo))
+                let i: u64 = 0u64
+                while i < lo {
+                    cand.push(d.cur[i])
+                    i += 1u64
+                }
+                let j: u64 = hi
+                while j < len {
+                    cand.push(d.cur[j])
+                    j += 1u64
+                }
+                d.pending = cons_clone_u64s(cand.view_of())
+                d.has_pending = true
+                d.pending_was_subset = false
+                d.probes += 1u64
+                return .Some(move cand)
+            }
+            // At n == 2, the two subsets equal the two complements already tested.
+            if d.n > 2u64 {
+                d.phase = DDMIN_PHASE_SUBSETS
+                d.chunk_idx = 0u64
+                continue
+            }
+        } else if d.phase == DDMIN_PHASE_SUBSETS {
+            if d.chunk_idx < d.n {
+                let ci: u64 = d.chunk_idx
+                let lo: u64 = (ci * len) / d.n
+                let hi: u64 = ((ci + 1u64) * len) / d.n
+                d.chunk_idx += 1u64
+                let cand: Vec<u64> = Vec.with_capacity<u64>(hi - lo)
+                let i: u64 = lo
+                while i < hi {
+                    cand.push(d.cur[i])
+                    i += 1u64
+                }
+                d.pending = cons_clone_u64s(cand.view_of())
+                d.has_pending = true
+                d.pending_was_subset = true
+                d.probes += 1u64
+                return .Some(move cand)
+            }
+        }
+        if d.n >= len {
+            d.phase = DDMIN_PHASE_DONE
+            return .None
+        }
+        d.n = if d.n > len / 2u64 { len } else { d.n * 2u64 }
+        d.phase = DDMIN_PHASE_COMPLEMENTS
+        d.chunk_idx = 0u64
+    }
+    .None
+}
+
+/// Records whether the most recent candidate from `DdminState.next_candidate` reproduced the failure.
+pub fn DdminState.report(mut d: DdminState, reproduced: bool) {
+    if !d.has_pending {
+        return
+    }
+    d.has_pending = false
+    if d.phase == DDMIN_PHASE_EMPTY {
+        if reproduced {
+            d.cur.clear()
+        }
+        d.pending.clear()
+        d.phase = DDMIN_PHASE_DONE
+        return
+    }
+    if reproduced {
+        d.cur = cons_clone_u64s(d.pending.view_of())
+        let new_len: u64 = d.cur.len()
+        if new_len == 0u64 {
+            d.phase = DDMIN_PHASE_DONE
+        } else if new_len == 1u64 {
+            d.phase = DDMIN_PHASE_EMPTY
+        } else {
+            let next_n: u64 = if d.pending_was_subset {
+                2u64
+            } else if d.n > 2u64 {
+                d.n - 1u64
+            } else {
+                2u64
+            }
+            d.n = if next_n > new_len { new_len } else { next_n }
+            d.phase = DDMIN_PHASE_COMPLEMENTS
+            d.chunk_idx = 0u64
+        }
+    }
+    d.pending.clear()
+}
+
+/// Active phase of the 3-pass `EpisodeShrinker`.
+@derive(Copy, Eq)
+pub enum ShrinkPass {
+    /// Optional prefix truncation probe (`0..=fail_step`) at the start of Pass 1.
+    Truncate,
+    /// Pass 1: Zeller `ddmin` chunk removal/subsetting over episode steps.
+    Steps,
+    /// Pass 2: clearing unnecessary per-step fault-injection flags (all, per-step, then per-bit).
+    Faults,
+    /// Pass 3: Zeller `ddmin` shrinking of the initial inventory slot subset.
+    Inventory,
+    /// Shrinking finished (or stopped at `max_probes`).
+    Done,
+}
+
+/// One candidate (or final minimized) episode emitted by `EpisodeShrinker`.
+pub struct ShrinkCandidate {
+    /// Original step indices retained, in execution order.
+    pub step_indices: Vec<u64>
+    /// Per-step fault bitmasks parallel to `step_indices` (`0` means no fault on that step).
+    pub step_faults: Vec<u32>
+    /// Original initial-inventory entry indices retained, in original order.
+    pub inv_indices: Vec<u64>
+}
+
+/// Final summary returned by `EpisodeShrinker.finish` and `shrink_episode`.
+pub struct ShrinkResult {
+    /// Smallest candidate that preserved `target_kind`.
+    pub best: ShrinkCandidate
+    /// Violation kind preserved across every accepted shrink step.
+    pub target_kind: ViolationKind
+    /// Total probes executed across all passes.
+    pub probes: u64
+    /// `true` when shrinking stopped early because `max_probes` was reached.
+    pub budget_exhausted: bool
+}
+
+/// Pull-based 3-pass Zeller `ddmin` episode shrinker:
+/// 1. Optional prefix truncation (`0..=fail_step`) + Zeller `ddmin` over steps,
+/// 2. Per-step fault-flag stripping (clear-all, whole-step, then single-bit),
+/// 3. Zeller `ddmin` over initial inventory entries.
+///
+/// Only candidates reproducing the exact `target_kind` are accepted by `report`.
+pub struct EpisodeShrinker {
+    /// Target violation kind that every accepted candidate must reproduce.
+    pub target_kind: ViolationKind
+    /// Current shrinking pass.
+    pub pass: ShrinkPass
+    /// Total candidate probes emitted across all passes.
+    pub probes: u64
+    /// Maximum probes allowed across all passes (`0` means unlimited).
+    pub max_probes: u64
+    /// `true` when shrinking stopped because `max_probes` was hit.
+    pub budget_exhausted: bool
+    priv trunc_len: u64
+    priv step_ddmin: DdminState
+    priv inv_ddmin: DdminState
+    priv best_steps: Vec<u64>
+    priv best_faults_by_orig: Vec<u32>
+    priv best_inv: Vec<u64>
+    priv fault_tried_clear_all: bool
+    priv fault_step_pos: u64
+    priv fault_bit: u8
+    priv fault_pending_kind: u8
+    priv fault_pending_orig: u64
+    priv fault_pending_mask: u32
+    priv has_pending: bool
+    priv pending_pass: ShrinkPass
+    priv pending_steps: Vec<u64>
+    priv pending_inv: Vec<u64>
+}
+
+priv fn cons_gather_faults(steps: [u64], faults_by_orig: [u32], clear_all: bool, ov_orig: u64, ov_mask: u32, has_ov: bool) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity<u32>(steps.len())
+    let i: u64 = 0u64
+    while i < steps.len() {
+        let orig: u64 = steps[i]
+        let f: u32 = if clear_all {
+            0u32
+        } else if has_ov && orig == ov_orig {
+            ov_mask
+        } else if orig < faults_by_orig.len() {
+            faults_by_orig[orig]
+        } else {
+            0u32
+        }
+        out.push(f)
+        i += 1u64
+    }
+    out
+}
+
+/// Creates a 3-pass `EpisodeShrinker` with `DEFAULT_SHRINK_MAX_PROBES`.
+///
+/// `fail_step` optionally gives the 0-based step index where a mid-episode violation fired;
+/// `0..=fail_step` is probed first and kept only if it reproduces `target_kind`.
+/// `step_faults` holds one `u32` fault bitmask per original step (shorter slices pad with `0`).
+pub fn EpisodeShrinker.new(
+    step_count: u64,
+    fail_step: Option<u64>,
+    step_faults: [u32],
+    inv_count: u64,
+    target_kind: ViolationKind,
+) -> EpisodeShrinker {
+    EpisodeShrinker.with_max_probes(step_count, fail_step, step_faults, inv_count, target_kind, DEFAULT_SHRINK_MAX_PROBES)
+}
+
+/// Creates a 3-pass `EpisodeShrinker` with an explicit `max_probes` budget (`0` = unlimited).
+pub fn EpisodeShrinker.with_max_probes(
+    step_count: u64,
+    fail_step: Option<u64>,
+    step_faults: [u32],
+    inv_count: u64,
+    target_kind: ViolationKind,
+    max_probes: u64,
+) -> EpisodeShrinker {
+    let faults: Vec<u32> = Vec.with_capacity<u32>(step_count)
+    let i: u64 = 0u64
+    while i < step_count {
+        faults.push(if i < step_faults.len() { step_faults[i] } else { 0u32 })
+        i += 1u64
+    }
+    let trunc_len: u64 = match fail_step {
+        .Some(t) => if step_count > 1u64 && t < step_count - 1u64 { t + 1u64 } else { 0u64 },
+        .None => 0u64,
+    }
+    let init_pass: ShrinkPass = if target_kind == .Ok {
+        .Done
+    } else if trunc_len > 0u64 {
+        .Truncate
+    } else {
+        .Steps
+    }
+    EpisodeShrinker {
+        target_kind,
+        pass: init_pass,
+        probes: 0u64,
+        max_probes,
+        budget_exhausted: false,
+        trunc_len,
+        step_ddmin: DdminState.new(step_count, 0u64),
+        inv_ddmin: DdminState.new(inv_count, 0u64),
+        best_steps: cons_iota(step_count),
+        best_faults_by_orig: move faults,
+        best_inv: cons_iota(inv_count),
+        fault_tried_clear_all: false,
+        fault_step_pos: 0u64,
+        fault_bit: FAULT_BIT_WHOLE,
+        fault_pending_kind: FAULT_PENDING_NONE,
+        fault_pending_orig: 0u64,
+        fault_pending_mask: 0u32,
+        has_pending: false,
+        pending_pass: .Done,
+        pending_steps: Vec.new<u64>(),
+        pending_inv: Vec.new<u64>(),
+    }
+}
+
+priv fn cons_make_pending_candidate(sh: EpisodeShrinker) -> ShrinkCandidate {
+    match sh.pending_pass {
+        .Truncate | .Steps => ShrinkCandidate {
+            step_indices: cons_clone_u64s(sh.pending_steps.view_of()),
+            step_faults: cons_gather_faults(sh.pending_steps.view_of(), sh.best_faults_by_orig.view_of(), false, 0u64, 0u32, false),
+            inv_indices: cons_clone_u64s(sh.best_inv.view_of()),
+        },
+        .Faults => ShrinkCandidate {
+            step_indices: cons_clone_u64s(sh.best_steps.view_of()),
+            step_faults: cons_gather_faults(
+                sh.best_steps.view_of(),
+                sh.best_faults_by_orig.view_of(),
+                sh.fault_pending_kind == FAULT_PENDING_CLEAR_ALL,
+                sh.fault_pending_orig,
+                sh.fault_pending_mask,
+                sh.fault_pending_kind == FAULT_PENDING_ONE,
+            ),
+            inv_indices: cons_clone_u64s(sh.best_inv.view_of()),
+        },
+        _ => ShrinkCandidate {
+            step_indices: cons_clone_u64s(sh.best_steps.view_of()),
+            step_faults: cons_gather_faults(sh.best_steps.view_of(), sh.best_faults_by_orig.view_of(), false, 0u64, 0u32, false),
+            inv_indices: cons_clone_u64s(sh.pending_inv.view_of()),
+        },
+    }
+}
+
+priv fn cons_emit_pending(mut sh: EpisodeShrinker, pass: ShrinkPass) -> Option<ShrinkCandidate> {
+    if sh.max_probes > 0u64 && sh.probes >= sh.max_probes {
+        sh.budget_exhausted = true
+        sh.pass = .Done
+        return .None
+    }
+    sh.pending_pass = pass
+    sh.has_pending = true
+    sh.probes += 1u64
+    .Some(cons_make_pending_candidate(sh))
+}
+
+/// Returns the next candidate episode to execute, or `.None` when all 3 passes are done.
+pub fn EpisodeShrinker.next_candidate(mut sh: EpisodeShrinker) -> Option<ShrinkCandidate> {
+    if sh.has_pending {
+        return .Some(cons_make_pending_candidate(sh))
+    }
+    while true {
+        match sh.pass {
+            .Truncate => {
+                sh.pending_steps = cons_iota(sh.trunc_len)
+                return cons_emit_pending(mut sh, .Truncate)
+            }
+            .Steps => {
+                if DdminState.next_candidate(mut sh.step_ddmin) is .Some(cand_steps) {
+                    sh.pending_steps = move cand_steps
+                    return cons_emit_pending(mut sh, .Steps)
+                }
+                sh.best_steps = DdminState.best(sh.step_ddmin)
+                sh.pass = .Faults
+                sh.fault_tried_clear_all = false
+                sh.fault_step_pos = 0u64
+                sh.fault_bit = FAULT_BIT_WHOLE
+            }
+            .Faults => {
+                if !sh.fault_tried_clear_all {
+                    sh.fault_tried_clear_all = true
+                    let nonzero: u64 = 0u64
+                    let i: u64 = 0u64
+                    while i < sh.best_steps.len() {
+                        if sh.best_faults_by_orig[sh.best_steps[i]] != 0u32 {
+                            nonzero += 1u64
+                        }
+                        i += 1u64
+                    }
+                    if nonzero == 0u64 {
+                        sh.pass = .Inventory
+                        continue
+                    }
+                    if nonzero >= 2u64 {
+                        sh.fault_pending_kind = FAULT_PENDING_CLEAR_ALL
+                        sh.fault_pending_orig = 0u64
+                        sh.fault_pending_mask = 0u32
+                        return cons_emit_pending(mut sh, .Faults)
+                    }
+                }
+                let emitted: bool = false
+                while sh.fault_step_pos < sh.best_steps.len() && !emitted {
+                    let orig: u64 = sh.best_steps[sh.fault_step_pos]
+                    let mask: u32 = sh.best_faults_by_orig[orig]
+                    if mask == 0u32 {
+                        sh.fault_step_pos += 1u64
+                        sh.fault_bit = FAULT_BIT_WHOLE
+                    } else if sh.fault_bit == FAULT_BIT_WHOLE {
+                        sh.fault_pending_kind = FAULT_PENDING_ONE
+                        sh.fault_pending_orig = orig
+                        sh.fault_pending_mask = 0u32
+                        // If only one bit is set, clearing the whole mask already tests that bit.
+                        if (mask & (mask - 1u32)) == 0u32 {
+                            sh.fault_step_pos += 1u64
+                            sh.fault_bit = FAULT_BIT_WHOLE
+                        } else {
+                            sh.fault_bit = 0u8
+                        }
+                        emitted = true
+                    } else {
+                        while sh.fault_bit < 32u8 && (mask & (1u32 << sh.fault_bit.to_u32())) == 0u32 {
+                            sh.fault_bit += 1u8
+                        }
+                        if sh.fault_bit >= 32u8 {
+                            sh.fault_step_pos += 1u64
+                            sh.fault_bit = FAULT_BIT_WHOLE
+                        } else {
+                            let bit_mask: u32 = 1u32 << sh.fault_bit.to_u32()
+                            sh.fault_pending_kind = FAULT_PENDING_ONE
+                            sh.fault_pending_orig = orig
+                            sh.fault_pending_mask = mask ^ bit_mask
+                            sh.fault_bit += 1u8
+                            emitted = true
+                        }
+                    }
+                }
+                if emitted {
+                    return cons_emit_pending(mut sh, .Faults)
+                }
+                sh.pass = .Inventory
+            }
+            .Inventory => {
+                if DdminState.next_candidate(mut sh.inv_ddmin) is .Some(cand_inv) {
+                    sh.pending_inv = move cand_inv
+                    return cons_emit_pending(mut sh, .Inventory)
+                }
+                sh.best_inv = DdminState.best(sh.inv_ddmin)
+                sh.pass = .Done
+                return .None
+            }
+            .Done => {
+                return .None
+            }
+        }
+    }
+    .None
+}
+
+/// Records whether the last candidate matched the caller's target failure predicate.
+pub fn EpisodeShrinker.report_reproduced(mut sh: EpisodeShrinker, reproduced: bool) {
+    if !sh.has_pending {
+        return
+    }
+    sh.has_pending = false
+    match sh.pending_pass {
+        .Truncate => {
+            if reproduced {
+                sh.best_steps = cons_clone_u64s(sh.pending_steps.view_of())
+                sh.step_ddmin = DdminState.from_indices(sh.best_steps.view_of(), 0u64)
+            }
+            sh.pending_steps.clear()
+            sh.pass = .Steps
+        }
+        .Steps => {
+            DdminState.report(mut sh.step_ddmin, reproduced)
+            if reproduced {
+                sh.best_steps = DdminState.best(sh.step_ddmin)
+            }
+            sh.pending_steps.clear()
+        }
+        .Faults => {
+            if reproduced {
+                if sh.fault_pending_kind == FAULT_PENDING_CLEAR_ALL {
+                    let i: u64 = 0u64
+                    while i < sh.best_steps.len() {
+                        sh.best_faults_by_orig[sh.best_steps[i]] = 0u32
+                        i += 1u64
+                    }
+                    sh.pass = .Inventory
+                } else if sh.fault_pending_kind == FAULT_PENDING_ONE {
+                    sh.best_faults_by_orig[sh.fault_pending_orig] = sh.fault_pending_mask
+                    if sh.fault_pending_mask == 0u32 && sh.fault_bit != FAULT_BIT_WHOLE {
+                        sh.fault_step_pos += 1u64
+                        sh.fault_bit = FAULT_BIT_WHOLE
+                    }
+                }
+            }
+            sh.fault_pending_kind = FAULT_PENDING_NONE
+        }
+        .Inventory => {
+            DdminState.report(mut sh.inv_ddmin, reproduced)
+            if reproduced {
+                sh.best_inv = DdminState.best(sh.inv_ddmin)
+            }
+            sh.pending_inv.clear()
+        }
+        .Done => {}
+    }
+}
+
+/// Records the `ViolationKind` observed for the last candidate; accepts only when
+/// `observed == sh.target_kind && observed != ViolationKind.Ok`.
+pub fn EpisodeShrinker.report(mut sh: EpisodeShrinker, observed: ViolationKind) {
+    let ok: bool = observed != .Ok && observed == sh.target_kind
+    EpisodeShrinker.report_reproduced(mut sh, ok)
+}
+
+/// Returns a copy of the smallest candidate accepted so far.
+pub fn EpisodeShrinker.best(sh: EpisodeShrinker) -> ShrinkCandidate {
+    ShrinkCandidate {
+        step_indices: cons_clone_u64s(sh.best_steps.view_of()),
+        step_faults: cons_gather_faults(sh.best_steps.view_of(), sh.best_faults_by_orig.view_of(), false, 0u64, 0u32, false),
+        inv_indices: cons_clone_u64s(sh.best_inv.view_of()),
+    }
+}
+
+/// Returns the final `ShrinkResult` snapshot for `sh`.
+pub fn EpisodeShrinker.finish(sh: EpisodeShrinker) -> ShrinkResult {
+    ShrinkResult {
+        best: EpisodeShrinker.best(sh),
+        target_kind: sh.target_kind,
+        probes: sh.probes,
+        budget_exhausted: sh.budget_exhausted,
+    }
+}
+
+/// Runs Zeller `ddmin` over `0..len` using a pure predicate closure `probe`.
+pub fn ddmin_indices(len: u64, max_probes: u64, probe: ([u64]) -> bool) -> Vec<u64> {
+    let d: DdminState = DdminState.new(len, max_probes)
+    while DdminState.next_candidate(mut d) is .Some(cand) {
+        let hit: bool = probe(cand.view_of())
+        DdminState.report(mut d, hit)
+    }
+    DdminState.best(d)
+}
+
+/// Runs the 3-pass `EpisodeShrinker` using a pure evaluator closure `probe`.
+pub fn shrink_episode(
+    step_count: u64,
+    fail_step: Option<u64>,
+    step_faults: [u32],
+    inv_count: u64,
+    target_kind: ViolationKind,
+    max_probes: u64,
+    probe: (ShrinkCandidate) -> ViolationKind,
+) -> ShrinkResult {
+    let sh: EpisodeShrinker = EpisodeShrinker.with_max_probes(
+        step_count,
+        fail_step,
+        step_faults,
+        inv_count,
+        target_kind,
+        max_probes,
+    )
+    while EpisodeShrinker.next_candidate(mut sh) is .Some(cand) {
+        let got: ViolationKind = probe(cand)
+        EpisodeShrinker.report(mut sh, got)
+    }
+    EpisodeShrinker.finish(sh)
+}
+
+// ---------------------------------------------------------------------------
+// `ContainerSession` randomized conservation fuzzer
+// ---------------------------------------------------------------------------
+
+priv const CF_GRP_HOTBAR: u8 = 0u8
+priv const CF_GRP_MAIN: u8 = 1u8
+priv const CF_GRP_OFFHAND: u8 = 2u8
+priv const CF_GRP_INPUT: u8 = 3u8
+priv const CF_GRP_FUEL: u8 = 4u8
+priv const CF_GRP_OUTPUT: u8 = 5u8
+priv const CF_GRP_GHOST: u8 = 6u8
+
+priv const CF_SLOT_OFFHAND: u64 = 36u64
+priv const CF_SLOT_INPUT_0: u64 = 37u64
+priv const CF_SLOT_INPUT_1: u64 = 38u64
+priv const CF_SLOT_FUEL: u64 = 39u64
+priv const CF_SLOT_OUTPUT: u64 = 40u64
+priv const CF_SLOT_GHOST_0: u64 = 41u64
+priv const CF_SLOT_GHOST_1: u64 = 42u64
+priv const CF_SLOT_COUNT: u64 = 43u64
+
+priv const CF_TAG_FUEL: u64 = 0xF0E1_0000_0000_0001u64
+priv const CF_ITEM_COBBLE: u64 = 0xC0BB_1E00_0000_0001u64
+priv const CF_ITEM_IRON: u64 = 0x1200_1960_0000_0002u64
+priv const CF_ITEM_COAL: u64 = 0xC0A1_0000_0000_0003u64
+priv const CF_ITEM_PEARL: u64 = 0x9EA2_1000_0000_0004u64
+priv const CF_ITEM_PICK: u64 = 0xD1A0_91C4_0000_0005u64
+priv const CF_ITEM_COLLIDE_A: u64 = 0xA123_4567_89AB_CDEFu64
+priv const CF_ITEM_COLLIDE_B: u64 = 0xB123_4567_89AB_CDEFu64
+priv const CF_CATALOG_LEN: u64 = 13u64
+
+/// One deterministic step executed by `fuzz_container_session`.
+@derive(Copy, Eq)
+pub struct ContainerFuzzStep {
+    /// Target `SlotAction` dispatched to `apply_click`.
+    pub action: SlotAction
+    /// Target slot index (or `CONTAINER_SLOT_OUTSIDE`, or out-of-range for rejection probes).
+    pub slot_id: i32
+    /// Action parameter (hotbar key, scroll delta, `PickupAll` button, or `QUICK_CRAFT_BEGIN_*`).
+    pub param: i32
+    /// Up to 6 slots visited when `action == SlotAction.QuickCraft`.
+    pub drag_slots: [u16; 6]
+    /// Number of valid entries in `drag_slots` (`0..=6`).
+    pub drag_len: u8
+    /// When `true` on `QuickCraft`, omits the `END` step to test interrupted drags.
+    pub drag_interrupted: bool
+    /// Offset added to `s.screen_rev` (`0` = fresh, `1` = stale-revision probe).
+    pub rev_offset: u32
+    /// Passed as `can_reach` to `apply_click`.
+    pub can_reach: bool
+}
+
+/// Minimized failure record produced when `fuzz_container_session` detects a violation.
+pub struct ContainerFuzzFailure {
+    /// Violation classification.
+    pub kind: ViolationKind
+    /// Zero-based episode index.
+    pub episode: u64
+    /// Independent seed for this episode (`episode_seed(root_seed, episode)`).
+    pub episode_seed: u64
+    /// Original step count before shrinking.
+    pub raw_steps: u64
+    /// Minimized step count after 3-pass `EpisodeShrinker`.
+    pub shrunk_steps: u64
+    /// Minimized initial `(slot_index, stack)` entries (`slot_index == 43` denotes `carried`).
+    pub shrunk_init: Vec<(u16, SlotStack)>
+    /// Minimized action sequence reproducing `kind`.
+    pub shrunk_actions: Vec<ContainerFuzzStep>
+    /// Per-`(item_hash, meta_id)` deltas observed on the failure.
+    pub deltas: Vec<MassDelta>
+}
+
+/// Summary returned by `fuzz_container_session`.
+pub struct ContainerFuzzReport {
+    /// `true` when every episode and step satisfied all conservation and stack-bound invariants.
+    pub ok: bool
+    /// Root seed passed to `fuzz_container_session`.
+    pub seed: u64
+    /// Number of episodes requested.
+    pub runs: u64
+    /// Number of episodes completed without failing.
+    pub runs_completed: u64
+    /// Total steps executed across all episodes (excluding shrink probes).
+    pub total_steps: u64
+    /// Total steps that returned `ClickStatus.Applied`.
+    pub applied_steps: u64
+    /// Bitmask of `SlotAction` variants exercised (bits `0..=9`).
+    pub actions_seen_mask: u16
+    /// First violation found, shrunk with `EpisodeShrinker` (`.None` when `ok` is `true`).
+    pub first_violation: Option<ContainerFuzzFailure>
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cf_action_bit(action: SlotAction) -> u16 {
+    match action {
+        .PickupLeft => 1u16 << 0u16,
+        .PickupRight => 1u16 << 1u16,
+        .QuickMove => 1u16 << 2u16,
+        .SwapHotbar => 1u16 << 3u16,
+        .CloneCreative => 1u16 << 4u16,
+        .ThrowOne => 1u16 << 5u16,
+        .ThrowAll => 1u16 << 6u16,
+        .QuickCraft => 1u16 << 7u16,
+        .PickupAll => 1u16 << 8u16,
+        .Scroll => 1u16 << 9u16,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cf_catalog_item(idx: u64) -> (u64, i32, u32) {
+    match idx % CF_CATALOG_LEN {
+        0u64 => (CF_ITEM_COBBLE, 64i32, 0u32),
+        1u64 => (CF_ITEM_IRON, 64i32, 0u32),
+        2u64 => (CF_ITEM_IRON, 64i32, 3u32),
+        3u64 => (CF_ITEM_COAL, 64i32, 0u32),
+        4u64 => (CF_ITEM_PEARL, 16i32, 0u32),
+        5u64 => (CF_ITEM_PEARL, 16i32, 7u32),
+        6u64 => (CF_ITEM_PICK, 1i32, 0u32),
+        7u64 => (CF_ITEM_PICK, 1i32, 1u32),
+        8u64 => (CF_ITEM_PICK, 1i32, 2u32),
+        9u64 => (CF_ITEM_IRON, 64i32, META_ID_INVALID),
+        10u64 => (CF_ITEM_IRON, 16i32, META_ID_INVALID),
+        11u64 => (CF_ITEM_COLLIDE_A, 64i32, 0u32),
+        _ => (CF_ITEM_COLLIDE_B, 64i32, 0u32),
+    }
+}
+
+priv fn cf_build_session() -> ContainerSession {
+    let s: ContainerSession = ContainerSession.new(1u64, 1u32, 0i32, 0i32, 64i32, 0i32)
+    let i: u64 = 0u64
+    while i < 9u64 {
+        let _: u16 = ContainerSession.add_slot(mut s, .PlayerHotbar, CF_GRP_HOTBAR, 0i16, 0i16, 0i32, 0u64)
+        i += 1u64
+    }
+    while i < 36u64 {
+        let _: u16 = ContainerSession.add_slot(mut s, .PlayerMain, CF_GRP_MAIN, 0i16, 0i16, 0i32, 0u64)
+        i += 1u64
+    }
+    let _: u16 = ContainerSession.add_slot(mut s, .PlayerOffhand, CF_GRP_OFFHAND, 0i16, 0i16, 0i32, 0u64)
+    let _: u16 = ContainerSession.add_slot(mut s, .MachineInput, CF_GRP_INPUT, 0i16, 0i16, 0i32, 0u64)
+    let _: u16 = ContainerSession.add_slot(mut s, .MachineInput, CF_GRP_INPUT, 0i16, 0i16, 8i32, 0u64)
+    let _: u16 = ContainerSession.add_slot(mut s, .MachineFuel, CF_GRP_FUEL, 0i16, 0i16, 0i32, CF_TAG_FUEL)
+    let _: u16 = ContainerSession.add_slot(mut s, .MachineOutput, CF_GRP_OUTPUT, 0i16, 0i16, 0i32, 0u64)
+    let _: u16 = ContainerSession.add_slot(mut s, .GhostFilter, CF_GRP_GHOST, 0i16, 0i16, 0i32, 0u64)
+    let _: u16 = ContainerSession.add_slot(mut s, .GhostFilter, CF_GRP_GHOST, 0i16, 0i16, 64i32, 0u64)
+
+    ContainerSession.add_item_tag(mut s, CF_ITEM_COAL, CF_TAG_FUEL)
+
+    ContainerSession.add_rule(mut s, CF_GRP_OUTPUT, CF_GRP_HOTBAR, 0u8, true)
+    ContainerSession.add_rule(mut s, CF_GRP_OUTPUT, CF_GRP_MAIN, 1u8, true)
+    ContainerSession.add_rule(mut s, CF_GRP_INPUT, CF_GRP_MAIN, 0u8, false)
+    ContainerSession.add_rule(mut s, CF_GRP_INPUT, CF_GRP_HOTBAR, 1u8, false)
+    ContainerSession.add_rule(mut s, CF_GRP_FUEL, CF_GRP_MAIN, 0u8, false)
+    ContainerSession.add_rule(mut s, CF_GRP_FUEL, CF_GRP_HOTBAR, 1u8, false)
+    ContainerSession.add_rule(mut s, CF_GRP_HOTBAR, CF_GRP_FUEL, 0u8, false)
+    ContainerSession.add_rule(mut s, CF_GRP_HOTBAR, CF_GRP_INPUT, 1u8, false)
+    ContainerSession.add_rule(mut s, CF_GRP_HOTBAR, CF_GRP_MAIN, 2u8, false)
+    ContainerSession.add_rule(mut s, CF_GRP_MAIN, CF_GRP_FUEL, 0u8, false)
+    ContainerSession.add_rule(mut s, CF_GRP_MAIN, CF_GRP_INPUT, 1u8, false)
+    ContainerSession.add_rule(mut s, CF_GRP_MAIN, CF_GRP_HOTBAR, 2u8, false)
+    ContainerSession.add_rule(mut s, CF_GRP_OFFHAND, CF_GRP_INPUT, 0u8, false)
+    ContainerSession.add_rule(mut s, CF_GRP_OFFHAND, CF_GRP_MAIN, 1u8, false)
+    s
+}
+
+priv fn cf_pick_stack(mut rng: prim.SplitMix64, profile: u64, slot_override: i32, fuel_only: bool) -> SlotStack {
+    let (ih, ms, mid): (u64, i32, u32) = if fuel_only {
+        (CF_ITEM_COAL, 64i32, 0u32)
+    } else if profile == 3u64 {
+        // Heavy mix of 16-stacks, unstackables, stateful stacks, and META_ID_INVALID (16 vs 64 max).
+        let pick: u64 = 4u64 + rng.next_range(7u64)
+        cf_catalog_item(pick)
+    } else {
+        cf_catalog_item(rng.next_range(CF_CATALOG_LEN))
+    }
+    let cap: i32 = if slot_override > 0i32 && slot_override < ms { slot_override } else { ms }
+    let count: i32 = if cap <= 1i32 {
+        1i32
+    } else if rng.next_range(5u64) == 0u64 {
+        cap
+    } else {
+        1i32 + rng.next_range(cap.to_u64()).to_i32()
+    }
+    SlotStack.new(ih, count, ms, mid)
+}
+
+priv fn cf_gen_init(mut rng: prim.SplitMix64, profile: u64) -> Vec<(u16, SlotStack)> {
+    let init: Vec<(u16, SlotStack)> = Vec.with_capacity<(u16, SlotStack)>(CF_SLOT_COUNT + 1u64)
+    let skip_slot: u64 = if profile == 2u64 { rng.next_range(36u64) } else { 99u64 }
+    let i: u64 = 0u64
+    while i < 36u64 {
+        let fill: bool = if profile == 1u64 {
+            true
+        } else if profile == 2u64 {
+            i != skip_slot
+        } else {
+            rng.next_range(2u64) == 0u64
+        }
+        if fill {
+            init.push((i.to_u16(), cf_pick_stack(mut rng, profile, 0i32, false)))
+        }
+        i += 1u64
+    }
+    if rng.next_range(2u64) == 0u64 {
+        init.push((CF_SLOT_OFFHAND.to_u16(), cf_pick_stack(mut rng, profile, 0i32, false)))
+    }
+    if rng.next_range(2u64) == 0u64 {
+        init.push((CF_SLOT_INPUT_0.to_u16(), cf_pick_stack(mut rng, profile, 0i32, false)))
+    }
+    if rng.next_range(2u64) == 0u64 {
+        init.push((CF_SLOT_INPUT_1.to_u16(), cf_pick_stack(mut rng, profile, 8i32, false)))
+    }
+    if rng.next_range(2u64) == 0u64 {
+        init.push((CF_SLOT_FUEL.to_u16(), cf_pick_stack(mut rng, profile, 0i32, true)))
+    }
+    if rng.next_range(3u64) != 0u64 {
+        init.push((CF_SLOT_OUTPUT.to_u16(), cf_pick_stack(mut rng, profile, 0i32, false)))
+    }
+    if rng.next_range(2u64) == 0u64 {
+        init.push((CF_SLOT_GHOST_0.to_u16(), cf_pick_stack(mut rng, profile, 0i32, false)))
+    }
+    if rng.next_range(2u64) == 0u64 {
+        init.push((CF_SLOT_GHOST_1.to_u16(), cf_pick_stack(mut rng, profile, 64i32, false)))
+    }
+    // Slot index CF_SLOT_COUNT (43) represents the initial cursor-carried stack.
+    if profile == 1u64 || rng.next_range(3u64) == 0u64 {
+        init.push((CF_SLOT_COUNT.to_u16(), cf_pick_stack(mut rng, profile, 0i32, false)))
+    }
+    init
+}
+
+priv fn cf_gen_step(mut rng: prim.SplitMix64) -> ContainerFuzzStep {
+    let pick: u64 = rng.next_range(12u64)
+    let slot: i32 = if rng.next_range(24u64) == 0u64 {
+        // Bias toward machine and ghost slots frequently.
+        (CF_SLOT_INPUT_0 + rng.next_range(6u64)).to_i32()
+    } else if rng.next_range(4u64) == 0u64 {
+        (CF_SLOT_OFFHAND + rng.next_range(7u64)).to_i32()
+    } else {
+        rng.next_range(CF_SLOT_COUNT).to_i32()
+    }
+    let rev_offset: u32 = if rng.next_range(32u64) == 0u64 { 1u32 } else { 0u32 }
+    let can_reach: bool = rng.next_range(32u64) != 0u64
+    let empty_drag: [u16; 6] = [0u16; 6]
+    match pick {
+        0u64 | 1u64 => {
+            let at: i32 = if rng.next_range(10u64) == 0u64 { CONTAINER_SLOT_OUTSIDE } else { slot }
+            ContainerFuzzStep { action: .PickupLeft, slot_id: at, param: 0i32, drag_slots: empty_drag, drag_len: 0u8, drag_interrupted: false, rev_offset, can_reach }
+        }
+        2u64 | 3u64 => {
+            let at: i32 = if rng.next_range(10u64) == 0u64 { CONTAINER_SLOT_OUTSIDE } else { slot }
+            ContainerFuzzStep { action: .PickupRight, slot_id: at, param: 0i32, drag_slots: empty_drag, drag_len: 0u8, drag_interrupted: false, rev_offset, can_reach }
+        }
+        4u64 => ContainerFuzzStep { action: .QuickMove, slot_id: slot, param: 0i32, drag_slots: empty_drag, drag_len: 0u8, drag_interrupted: false, rev_offset, can_reach },
+        5u64 => {
+            let k: u64 = rng.next_range(11u64)
+            let param: i32 = if k < 9u64 { k.to_i32() } else if k == 9u64 { CONTAINER_SWAP_OFFHAND_PARAM } else { 9i32 }
+            ContainerFuzzStep { action: .SwapHotbar, slot_id: slot, param, drag_slots: empty_drag, drag_len: 0u8, drag_interrupted: false, rev_offset, can_reach }
+        }
+        6u64 => {
+            let at: i32 = if rng.next_range(8u64) == 0u64 { CONTAINER_SLOT_OUTSIDE } else { slot }
+            ContainerFuzzStep { action: .ThrowOne, slot_id: at, param: 0i32, drag_slots: empty_drag, drag_len: 0u8, drag_interrupted: false, rev_offset, can_reach }
+        }
+        7u64 => {
+            let at: i32 = if rng.next_range(8u64) == 0u64 { CONTAINER_SLOT_OUTSIDE } else { slot }
+            ContainerFuzzStep { action: .ThrowAll, slot_id: at, param: 0i32, drag_slots: empty_drag, drag_len: 0u8, drag_interrupted: false, rev_offset, can_reach }
+        }
+        8u64 => {
+            let mode_pick: u64 = rng.next_range(9u64)
+            let begin_p: i32 = if mode_pick < 4u64 {
+                QUICK_CRAFT_BEGIN_LEFT
+            } else if mode_pick < 8u64 {
+                QUICK_CRAFT_BEGIN_RIGHT
+            } else {
+                QUICK_CRAFT_BEGIN_CLONE
+            }
+            let dlen: u64 = 1u64 + rng.next_range(6u64)
+            let ds: [u16; 6] = [0u16; 6]
+            let i: u64 = 0u64
+            while i < dlen {
+                let target: u64 = if rng.next_range(3u64) == 0u64 {
+                    CF_SLOT_INPUT_0 + rng.next_range(6u64)
+                } else {
+                    rng.next_range(CF_SLOT_COUNT)
+                }
+                ds[i] = target.to_u16()
+                i += 1u64
+            }
+            let interrupted: bool = rng.next_range(6u64) == 0u64
+            ContainerFuzzStep { action: .QuickCraft, slot_id: CONTAINER_SLOT_OUTSIDE, param: begin_p, drag_slots: ds, drag_len: dlen.to_u8(), drag_interrupted: interrupted, rev_offset, can_reach }
+        }
+        9u64 => {
+            let btn: i32 = rng.next_range(2u64).to_i32()
+            ContainerFuzzStep { action: .PickupAll, slot_id: slot, param: btn, drag_slots: empty_drag, drag_len: 0u8, drag_interrupted: false, rev_offset, can_reach }
+        }
+        10u64 => {
+            let at: i32 = if rng.next_range(3u64) != 0u64 {
+                (CF_SLOT_GHOST_0 + rng.next_range(2u64)).to_i32()
+            } else {
+                slot
+            }
+            let delta: i32 = rng.next_range(17u64).to_i32() - 8i32
+            ContainerFuzzStep { action: .Scroll, slot_id: at, param: delta, drag_slots: empty_drag, drag_len: 0u8, drag_interrupted: false, rev_offset, can_reach }
+        }
+        _ => {
+            let at: i32 = if rng.next_range(6u64) == 0u64 { 999i32 } else { slot }
+            ContainerFuzzStep { action: .CloneCreative, slot_id: at, param: 0i32, drag_slots: empty_drag, drag_len: 0u8, drag_interrupted: false, rev_offset, can_reach }
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cf_invalid_meta_stats(s: ContainerSession) -> (u64, i32) {
+    let stacks: u64 = 0u64
+    let max_c: i32 = 0i32
+    let i: u64 = 0u64
+    while i < s.slots.len() {
+        let is_ghost: bool = i < s.defs.len() && s.defs[i].kind == .GhostFilter
+        let st: SlotStack = s.slots[i]
+        if !is_ghost && !SlotStack.is_empty(st) && st.meta_id == META_ID_INVALID {
+            stacks += 1u64
+            if st.count > max_c {
+                max_c = st.count
+            }
+        }
+        i += 1u64
+    }
+    if !SlotStack.is_empty(s.carried) && s.carried.meta_id == META_ID_INVALID {
+        stacks += 1u64
+        if s.carried.count > max_c {
+            max_c = s.carried.count
+        }
+    }
+    let d: u64 = 0u64
+    while d < s.dropped_items.len() {
+        let st: SlotStack = s.dropped_items[d]
+        if !SlotStack.is_empty(st) && st.meta_id == META_ID_INVALID {
+            stacks += 1u64
+            if st.count > max_c {
+                max_c = st.count
+            }
+        }
+        d += 1u64
+    }
+    (stacks, max_c)
+}
+
+@overflow(wrap)
+priv fn cf_add_rev(rev: u32, off: u32) -> u32 {
+    rev + off
+}
+
+priv fn cf_run_step(mut s: ContainerSession, step: ContainerFuzzStep) -> bool {
+    let rev: u32 = cf_add_rev(s.screen_rev, step.rev_offset)
+    if step.action == .QuickCraft {
+        let r0: ClickResult = apply_click(mut s, rev, CONTAINER_SLOT_OUTSIDE, .QuickCraft, step.param, false, step.can_reach)
+        let applied: bool = r0.status == .Applied
+        let i: u64 = 0u64
+        let n: u64 = if step.drag_len.to_u64() > 6u64 { 6u64 } else { step.drag_len.to_u64() }
+        while i < n {
+            let ri: ClickResult = apply_click(mut s, cf_add_rev(s.screen_rev, step.rev_offset), step.drag_slots[i].to_i32(), .QuickCraft, step.param + 1i32, false, step.can_reach)
+            if ri.status == .Applied {
+                applied = true
+            }
+            i += 1u64
+        }
+        if !step.drag_interrupted {
+            let re: ClickResult = apply_click(mut s, cf_add_rev(s.screen_rev, step.rev_offset), CONTAINER_SLOT_OUTSIDE, .QuickCraft, step.param + 2i32, false, step.can_reach)
+            if re.status == .Applied {
+                applied = true
+            }
+        }
+        return applied
+    }
+    let r: ClickResult = apply_click(mut s, rev, step.slot_id, step.action, step.param, false, step.can_reach)
+    r.status == .Applied
+}
+
+priv fn cf_eval_episode(
+    init_all: [(u16, SlotStack)],
+    inv_indices: [u64],
+    steps_all: [ContainerFuzzStep],
+    step_indices: [u64],
+) -> (ViolationKind, u64, u64, u64, u16, Vec<MassDelta>) {
+    let s: ContainerSession = cf_build_session()
+    let ii: u64 = 0u64
+    while ii < inv_indices.len() {
+        let (sid, st): (u16, SlotStack) = init_all[inv_indices[ii]]
+        if sid.to_u64() == CF_SLOT_COUNT {
+            s.carried = st
+        } else {
+            let _: bool = ContainerSession.set_slot(mut s, sid, st)
+        }
+        ii += 1u64
+    }
+    let start_mass: MassLedger = MassLedger.from_session(s)
+    let executed: u64 = 0u64
+    let applied: u64 = 0u64
+    let seen: u16 = 0u16
+    let si: u64 = 0u64
+    while si < step_indices.len() {
+        let step: ContainerFuzzStep = steps_all[step_indices[si]]
+        let (inv_cnt_before, inv_max_before): (u64, i32) = cf_invalid_meta_stats(s)
+        let out_before: SlotStack = s.slots[CF_SLOT_OUTPUT]
+        let is_single_pickup: bool = (step.action == .PickupLeft || step.action == .PickupRight)
+            && step.slot_id >= 0i32
+            && step.slot_id.to_u64() < CF_SLOT_COUNT
+            && s.defs[step.slot_id.to_u64()].kind != .GhostFilter
+        let pre_slot: SlotStack = if is_single_pickup { s.slots[step.slot_id.to_u64()] } else { SlotStack.empty() }
+        let pre_carried: SlotStack = s.carried
+
+        seen = seen | cf_action_bit(step.action)
+        if cf_run_step(mut s, step) {
+            applied += 1u64
+        }
+        executed += 1u64
+
+        let outside: MassLedger = MassLedger.from_session_outside(s)
+        let le_rep: ConservationReport = MassLedger.check_le(start_mass, outside)
+        if !ConservationReport.is_ok(le_rep) {
+            return (le_rep.kind, si, executed, applied, seen, le_rep.deltas)
+        }
+        let total: MassLedger = MassLedger.from_session(s)
+        let eq_rep: ConservationReport = MassLedger.check_eq(start_mass, total)
+        if !ConservationReport.is_ok(eq_rep) {
+            return (eq_rep.kind, si, executed, applied, seen, eq_rep.deltas)
+        }
+        let b_rep: ConservationReport = check_session_stack_bounds(s)
+        if !ConservationReport.is_ok(b_rep) {
+            return (b_rep.kind, si, executed, applied, seen, b_rep.deltas)
+        }
+
+        // Opaque META_ID_INVALID stacks may move, swap, or split, never merge into each other.
+        let (inv_cnt_after, inv_max_after): (u64, i32) = cf_invalid_meta_stats(s)
+        let merged_invalid: bool = inv_cnt_after < inv_cnt_before || inv_max_after > inv_max_before
+        let bad_pair_merge: bool = if is_single_pickup
+            && !SlotStack.is_empty(pre_slot)
+            && !SlotStack.is_empty(pre_carried)
+            && pre_slot.meta_id == META_ID_INVALID
+            && pre_carried.meta_id == META_ID_INVALID
+        {
+            let post_slot: SlotStack = s.slots[step.slot_id.to_u64()]
+            let post_carried: SlotStack = s.carried
+            let unchanged: bool = post_slot == pre_slot && post_carried == pre_carried
+            let swapped: bool = post_slot == pre_carried && post_carried == pre_slot
+            !unchanged && !swapped
+        } else {
+            false
+        }
+        if merged_invalid || bad_pair_merge {
+            let d: Vec<MassDelta> = Vec.new<MassDelta>()
+            d.push(MassDelta {
+                item_hash: CF_ITEM_IRON,
+                meta_id: META_ID_INVALID,
+                expected: inv_cnt_before.to_i64(),
+                actual: inv_cnt_after.to_i64(),
+            })
+            return (.MetaLoss, si, executed, applied, seen, move d)
+        }
+
+        // MachineOutput is strictly take-only: it may never gain items or change identity.
+        let out_after: SlotStack = s.slots[CF_SLOT_OUTPUT]
+        if !SlotStack.is_empty(out_after) {
+            let illegal_out: bool = SlotStack.is_empty(out_before)
+                || out_after.item_hash != out_before.item_hash
+                || out_after.meta_id != out_before.meta_id
+                || out_after.count > out_before.count
+            if illegal_out {
+                let d: Vec<MassDelta> = Vec.new<MassDelta>()
+                d.push(MassDelta {
+                    item_hash: out_after.item_hash,
+                    meta_id: out_after.meta_id,
+                    expected: out_before.count.to_i64(),
+                    actual: out_after.count.to_i64(),
+                })
+                return (.Dupe, si, executed, applied, seen, move d)
+            }
+        }
+        si += 1u64
+    }
+    (.Ok, 0u64, executed, applied, seen, Vec.new<MassDelta>())
+}
+
+/// Deterministically fuzzes `ContainerSession` across all 10 `SlotAction` variants in survival mode
+/// (`max_stack` `1`/`16`/`64`, `meta_id != 0`, `META_ID_INVALID`, `id28`-colliding hashes,
+/// 35/36 and 36/36 full inventories, `MachineInput` with tight override, `MachineFuel`,
+/// `MachineOutput`, `GhostFilter`, and `PlayerOffhand`).
+///
+/// Stops at the first violation and shrinks it with the 3-pass `EpisodeShrinker`.
+pub fn fuzz_container_session(seed: u64, runs: u64, steps: u64) -> ContainerFuzzReport {
+    let total_steps: u64 = 0u64
+    let applied_steps: u64 = 0u64
+    let seen_mask: u16 = 0u16
+    let ep: u64 = 0u64
+    while ep < runs {
+        let ep_seed: u64 = episode_seed(seed, ep)
+        let rng: prim.SplitMix64 = prim.SplitMix64.new(ep_seed)
+        let profile: u64 = ep % 4u64
+        let init_all: Vec<(u16, SlotStack)> = cf_gen_init(mut rng, profile)
+        let steps_all: Vec<ContainerFuzzStep> = Vec.with_capacity<ContainerFuzzStep>(steps)
+        let k: u64 = 0u64
+        while k < steps {
+            steps_all.push(cf_gen_step(mut rng))
+            k += 1u64
+        }
+        let all_inv: Vec<u64> = cons_iota(init_all.len())
+        let all_steps: Vec<u64> = cons_iota(steps_all.len())
+        let (kind, fail_idx, exec_n, app_n, ep_seen, deltas): (ViolationKind, u64, u64, u64, u16, Vec<MassDelta>) =
+            cf_eval_episode(init_all.view_of(), all_inv.view_of(), steps_all.view_of(), all_steps.view_of())
+        total_steps += exec_n
+        applied_steps += app_n
+        seen_mask = seen_mask | ep_seen
+        if kind != .Ok {
+            let no_faults: [u32; 1] = [0u32; 1]
+            let sh: EpisodeShrinker = EpisodeShrinker.new(
+                steps_all.len(),
+                .Some(fail_idx),
+                no_faults[0..0],
+                init_all.len(),
+                kind,
+            )
+            while EpisodeShrinker.next_candidate(mut sh) is .Some(cand) {
+                let (got, _, _, _, _, _): (ViolationKind, u64, u64, u64, u16, Vec<MassDelta>) =
+                    cf_eval_episode(init_all.view_of(), cand.inv_indices.view_of(), steps_all.view_of(), cand.step_indices.view_of())
+                EpisodeShrinker.report(mut sh, got)
+            }
+            let best: ShrinkCandidate = EpisodeShrinker.best(sh)
+            let shrunk_init: Vec<(u16, SlotStack)> = Vec.with_capacity<(u16, SlotStack)>(best.inv_indices.len())
+            let bi: u64 = 0u64
+            while bi < best.inv_indices.len() {
+                shrunk_init.push(init_all[best.inv_indices[bi]])
+                bi += 1u64
+            }
+            let shrunk_actions: Vec<ContainerFuzzStep> = Vec.with_capacity<ContainerFuzzStep>(best.step_indices.len())
+            let bs: u64 = 0u64
+            while bs < best.step_indices.len() {
+                shrunk_actions.push(steps_all[best.step_indices[bs]])
+                bs += 1u64
+            }
+            let shrunk_len: u64 = shrunk_actions.len()
+            let failure: ContainerFuzzFailure = ContainerFuzzFailure {
+                kind,
+                episode: ep,
+                episode_seed: ep_seed,
+                raw_steps: steps_all.len(),
+                shrunk_steps: shrunk_len,
+                shrunk_init: move shrunk_init,
+                shrunk_actions: move shrunk_actions,
+                deltas: move deltas,
+            }
+            return ContainerFuzzReport {
+                ok: false,
+                seed,
+                runs,
+                runs_completed: ep,
+                total_steps,
+                applied_steps,
+                actions_seen_mask: seen_mask,
+                first_violation: .Some(move failure),
+            }
+        }
+        ep += 1u64
+    }
+    ContainerFuzzReport {
+        ok: true,
+        seed,
+        runs,
+        runs_completed: runs,
+        total_steps,
+        applied_steps,
+        actions_seen_mask: seen_mask,
+        first_violation: .None,
+    }
+}

@@ -4504,31 +4504,7 @@ priv fn svc_dispatch_admin(
         let b_sl42: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx42)
         b_sl42[0u64].sim.broadcasts.push(msg.clone())
         let raw: [u8] = msg
-        if b_sl42[0u64].ring_routes.is_dual {
-            let target: u64 = b_sl42[0u64].ring_routes.server_cmd
-            if target == 0u64 {
-                let _d: bool = dual_ring_diag_push(
-                    b_sl42[0u64].diag_ring_addr,
-                    DIAG_SEV_WARN,
-                    DIAG_NO_MOD_SLOT,
-                    "CMD_RING_UNBOUND",
-                    "command opcode=${wire.CMD_CHAT} has no bound domain ring",
-                )
-            } else if !dual_ring_cmd_push(target, wire.CMD_CHAT, 1u16, raw) {
-                let _d: bool = dual_ring_diag_push(
-                    b_sl42[0u64].diag_ring_addr,
-                    DIAG_SEV_ERROR,
-                    DIAG_NO_MOD_SLOT,
-                    "CMD_RING_FULL",
-                    "command ring full: dropped opcode=${wire.CMD_CHAT}",
-                )
-            }
-        } else {
-            let ring: u64 = if b_sl42[0u64].ring_routes.legacy_cmd != 0u64 { b_sl42[0u64].ring_routes.legacy_cmd } else { b_sl42[0u64].cmd_ring_addr }
-            if ring != 0u64 {
-                let _ok: bool = legacy_cmd_push(ring, wire.CMD_CHAT, 1u16, raw)
-            }
-        }
+        let _ok: bool = rt_bridge_cmd_push_domain(b_sl42[0u64], CMD_DOMAIN_SERVER, wire.CMD_CHAT, 1u16, raw)
         abi_vtable.SVC_ERR_OK
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
@@ -6700,6 +6676,9 @@ priv fn svc_sim_record_component_intern(mut st: marrow.SimState, meta_id: u32, p
 }
 
 priv fn svc_ww_component_intern(mut b: HostBridge, meta_id: u32, payload: [u8]) -> bool needs { sys.SysC } {
+    if rt_consume_fuzz_fault(mut b, FUZZ_FAULT_COMPONENT_INTERN) {
+        return false
+    }
     if rt_bridge_has_server_cmd_ring(b) {
         if b.pending_component_interns.len() > 0u64 {
             let _flushed: u64 = rt_flush_pending_component_interns(mut b)

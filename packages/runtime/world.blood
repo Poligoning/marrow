@@ -1220,7 +1220,7 @@ priv fn rt_apply_port_mirror_sync_with_scratch(
 }
 
 /// Decodes one `wire.CMD_PORT_MIRROR_SYNC`-framed vanilla port snapshot (`24 B` LE header plus
-/// `slot_count * 40 B` `PortSlotDesc` records, matching `VanillaPortBusBridge.InventoryDelta.toPortMirrorSyncPayload`)
+/// `slot_count * 40 B` `PortSlotDesc` records, matching `HostCoreRuntime.encodePortMirrorSyncPayload`)
 /// and applies it directly into `ports`.
 ///
 /// A snapshot with `slot_count == 0` removes any mirrored port at `(dim, x, y, z, face)`.
@@ -1610,6 +1610,10 @@ pub fn rt_sync_player_item_details_from_bridge(mut b: HostBridge) -> u32 needs {
         b.player_item_details_ring_len,
         RT_ITEM_DETAILS_DRAIN_MAX,
     )
+    if applied > 0u32 && b.local_player_entity_id != 0u64 {
+        let local_eid: u64 = b.local_player_entity_id
+        rt_record_known_max_stacks_from_player_mid1(mut b, local_eid)
+    }
     if applied == 0u32
         && b.diag_ring_addr != 0u64
         && dual_ring_peek_len(b.player_item_details_ring_addr) == DUAL_RING_CORRUPT
@@ -2275,6 +2279,190 @@ priv fn rtw_storage_transfer(
     }
 }
 
+/// Records a canonical plain-item (`meta_id == 0`) `max_stack` in `b.known_item_max_stack`.
+/// Ignores empty hashes, stateful stacks (`meta_id != 0`), out-of-range values, and stays
+/// bounded by `RT_MAX_KNOWN_ITEM_MAX_STACK`. Zero-alloc when already cached with the same value.
+pub fn rt_record_known_item_max_stack(mut b: HostBridge, item_hash: u64, meta_id: u32, max_stack: i32) {
+    if item_hash == 0u64
+        || meta_id != 0u32
+        || max_stack <= 0i32
+        || max_stack > RT_VANILLA_MAX_STACK_HARD
+    {
+        return
+    }
+    let ms_u16: u16 = max_stack.to_u16()
+    if b.known_item_max_stack.lookup(item_hash) is .Some(cur) {
+        if cur == ms_u16 {
+            return
+        }
+    } else if b.known_item_max_stack.len() >= RT_MAX_KNOWN_ITEM_MAX_STACK {
+        return
+    }
+    b.known_item_max_stack.insert(item_hash, ms_u16)
+}
+
+/// Caches plain-item (`meta_id == 0`) `max_stack` values from the latest decoded `b.inv` snapshot.
+pub fn rt_record_known_max_stacks_from_inv(mut b: HostBridge) {
+    let i: u64 = 0u64
+    while i < b.inv.slots.len() {
+        let s: RtInvSlot = b.inv.slots[i]
+        if s.item_key != 0u64 && s.amount > 0i32 {
+            let meta_id: u32 = (s.meta_hash & 0xFFFF_FFFFu64).to_u32()
+            rt_record_known_item_max_stack(mut b, s.item_key, meta_id, s.max_stack)
+        }
+        i += 1u64
+    }
+    let c: RtInvSlot = b.inv.carried
+    if c.item_key != 0u64 && c.amount > 0i32 {
+        let c_meta: u32 = (c.meta_hash & 0xFFFF_FFFFu64).to_u32()
+        rt_record_known_item_max_stack(mut b, c.item_key, c_meta, c.max_stack)
+    }
+}
+
+/// Caches plain-item (`meta_id == 0`) `max_stack` values reported by `MID1` for `eid`.
+priv fn rt_record_known_max_stacks_from_player_mid1(mut b: HostBridge, eid: u64) {
+    let .Some(player) = world_mirror.get_player(b.world_mirror.players, eid) else {
+        return
+    }
+    let si: u64 = 0u64
+    while si < world_mirror.PLAYER_TOTAL_SLOTS {
+        let st: world_mirror.MirrorStack = player.slots[si]
+        if !world_mirror.mirror_stack_is_empty(st) && st.meta_id == 0u32 {
+            if world_mirror.get_player_item_details(b.world_mirror.players, eid, si.to_u16()) is .Some(d) {
+                if d.max_stack > 0u32 && d.max_stack <= RT_VANILLA_MAX_STACK_HARD.to_u32() {
+                    rt_record_known_item_max_stack(mut b, st.item_hash, 0u32, d.max_stack.to_i32())
+                }
+            }
+        }
+        si += 1u64
+    }
+}
+
+/// Clears any stale `MID1` entry on `(eid, slot)` when its `(item_hash, meta_id)` changes,
+/// because `world_mirror.set_player_slot` does not invalidate `PlayerMirror.item_details`.
+priv fn rtw_clear_player_slot_mid1(mut pm: world_mirror.PlayerMirror, eid: u64, slot: u16) {
+    if eid == 0u64 || world_mirror.get_player_item_details(pm, eid, slot).is_none() {
+        return
+    }
+    let ctrl: [u8; 20] = [0u8; 20]
+    if world_mirror.encode_mid1_control(mut ctrl, world_mirror.MID1_OP_CLEAR_SLOT, eid, slot.to_u32()) {
+        let _ok: bool = world_mirror.apply_player_item_details_mid1(mut pm, ctrl)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rtw_clamp_max_stack_hard(v: i32) -> i32 {
+    if v > RT_VANILLA_MAX_STACK_HARD { RT_VANILLA_MAX_STACK_HARD } else { v }
+}
+
+priv fn rtw_slot_known_max_stack(
+    pm: world_mirror.PlayerMirror,
+    eid: u64,
+    slot: u16,
+    st: world_mirror.MirrorStack,
+) -> Option<i32> {
+    if world_mirror.get_player_item_details(pm, eid, slot) is .Some(d) {
+        if d.max_stack > 0u32 {
+            let capped: i32 = if d.max_stack > RT_VANILLA_MAX_STACK_HARD.to_u32() {
+                RT_VANILLA_MAX_STACK_HARD
+            } else {
+                d.max_stack.to_i32()
+            }
+            return .Some(capped)
+        }
+    }
+    if st.max_stack > 0i32 {
+        return .Some(rtw_clamp_max_stack_hard(st.max_stack))
+    }
+    .None
+}
+
+priv fn rtw_find_mcnt_item_max_stack(mut b: HostBridge, item_hash: u64) -> Option<i32> needs { sys.SysC } {
+    sync_bridge_content_pack(mut b)
+    if b.sim.content_pack.len() > 0u64 {
+        if content.find_item(b.sim.content_pack.view_of(), item_hash) is .Some(def) {
+            if def.max_stack > 0u16 {
+                return .Some(rtw_clamp_max_stack_hard(def.max_stack.to_i32()))
+            }
+        }
+    }
+    let i: u64 = 0u64
+    while i < b.extra_content_packs.len() {
+        if content.find_item(b.extra_content_packs[i].view_of(), item_hash) is .Some(def) {
+            if def.max_stack > 0u16 {
+                return .Some(rtw_clamp_max_stack_hard(def.max_stack.to_i32()))
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Resolves the known `max_stack` for `(item_hash, meta_id)` in live mode:
+/// (1) `prev` slot (preferring `MID1`), (2) 42-slot scan of `player.slots` + `MID1`,
+/// (3) `MCNT` `ItemDef.max_stack`, (4) `b.known_item_max_stack` (`meta_id == 0` only).
+priv fn rtw_resolve_player_max_stack(
+    mut b: HostBridge,
+    eid: u64,
+    player: world_mirror.MirroredPlayer,
+    target_slot: u16,
+    prev: world_mirror.MirrorStack,
+    item_hash: u64,
+    meta_id: u32,
+) -> Option<i32> needs { sys.SysC } {
+    if !world_mirror.mirror_stack_is_empty(prev)
+        && prev.item_hash == item_hash
+        && prev.meta_id == meta_id
+    {
+        if rtw_slot_known_max_stack(b.world_mirror.players, eid, target_slot, prev) is .Some(ms) {
+            return .Some(ms)
+        }
+    }
+    let target_u: u64 = target_slot.to_u64()
+    let si: u64 = 0u64
+    while si < world_mirror.PLAYER_TOTAL_SLOTS {
+        if si != target_u {
+            let s: world_mirror.MirrorStack = player.slots[si]
+            if !world_mirror.mirror_stack_is_empty(s)
+                && s.item_hash == item_hash
+                && s.meta_id == meta_id
+            {
+                if rtw_slot_known_max_stack(b.world_mirror.players, eid, si.to_u16(), s) is .Some(ms) {
+                    return .Some(ms)
+                }
+            }
+        }
+        si += 1u64
+    }
+    if rtw_find_mcnt_item_max_stack(mut b, item_hash) is .Some(mcnt_ms) {
+        return .Some(mcnt_ms)
+    }
+    if meta_id == 0u32 {
+        if b.known_item_max_stack.lookup(item_hash) is .Some(cached) {
+            if cached > 0u16 {
+                return .Some(rtw_clamp_max_stack_hard(cached.to_i32()))
+            }
+        }
+    }
+    .None
+}
+
+/// Resolves the effective synchronous `max_stack` ceiling in offline `SimState` mode.
+priv fn rtw_resolve_offline_max_stack(mut b: HostBridge, item_hash: u64, meta_id: u32) -> i32 needs { sys.SysC } {
+    if rtw_find_mcnt_item_max_stack(mut b, item_hash) is .Some(mcnt_ms) {
+        return mcnt_ms
+    }
+    if meta_id == 0u32 {
+        if b.known_item_max_stack.lookup(item_hash) is .Some(cached) {
+            if cached > 0u16 {
+                return rtw_clamp_max_stack_hard(cached.to_i32())
+            }
+        }
+        return world_mirror.DEFAULT_MAX_STACK
+    }
+    RT_VANILLA_MAX_STACK_HARD
+}
+
 priv fn rtw_set_player_slot(
     mut b: HostBridge,
     player_id: u32,
@@ -2286,24 +2474,61 @@ priv fn rtw_set_player_slot(
         return false
     }
     if rt_bridge_uses_live_world(b) {
+        if b.player_item_details_ring_addr != 0u64 {
+            let _pid: u32 = rt_sync_player_item_details_from_bridge(mut b)
+        }
         let eid: u64 = rt_resolve_player_entity_id(b, player_id)
         let .Some(player) = world_mirror.get_player(b.world_mirror.players, eid) else {
             return false
         }
         let prev: world_mirror.MirrorStack = player.slots[su]
-        if !world_mirror.mirror_stack_is_empty(prev) && prev.meta_id == RT_META_ID_INVALID {
+        if !world_mirror.mirror_stack_is_empty(prev) {
+            if prev.meta_id == RT_META_ID_INVALID {
+                return false
+            }
+            if prev.meta_id == 0u32 {
+                if rtw_slot_known_max_stack(b.world_mirror.players, eid, slot, prev) is .Some(pms) {
+                    rt_record_known_item_max_stack(mut b, prev.item_hash, 0u32, pms)
+                }
+            }
+        }
+        let ms: world_mirror.MirrorStack = if marrow.stack_handle_is_empty(stack) {
+            world_mirror.mirror_stack_empty()
+        } else {
+            let in_meta: u32 = (stack.aux_val & 0xFFFF_FFFFu64).to_u32()
+            if in_meta == RT_META_ID_INVALID || stack.amount > RT_VANILLA_MAX_STACK_HARD.to_i64() {
+                return false
+            }
+            let known: Option<i32> = rtw_resolve_player_max_stack(
+                mut b,
+                eid,
+                player,
+                slot,
+                prev,
+                stack.key.bits,
+                in_meta,
+            )
+            let limit: i32 = match known {
+                .Some(k) => rtw_clamp_max_stack_hard(k),
+                .None => if in_meta == 0u32 { world_mirror.DEFAULT_MAX_STACK } else { RT_VANILLA_MAX_STACK_HARD },
+            }
+            if stack.amount > limit.to_i64() {
+                return false
+            }
+            let store_max: i32 = match known {
+                .Some(k) => rtw_clamp_max_stack_hard(k),
+                .None => if stack.amount > world_mirror.DEFAULT_MAX_STACK.to_i64() {
+                    RT_VANILLA_MAX_STACK_HARD
+                } else {
+                    world_mirror.DEFAULT_MAX_STACK
+                },
+            }
+            rt_handle_to_mirror_stack(stack, store_max)
+        }
+        if !world_mirror.mirror_stack_is_empty(ms) && ms.meta_id == RT_META_ID_INVALID {
             return false
         }
-        let max_stack: i32 = if !world_mirror.mirror_stack_is_empty(prev)
-            && prev.item_hash == stack.key.bits
-            && prev.max_stack > 0i32
-        {
-            prev.max_stack
-        } else {
-            world_mirror.DEFAULT_MAX_STACK
-        }
-        let ms: world_mirror.MirrorStack = rt_handle_to_mirror_stack(stack, max_stack)
-        if !world_mirror.mirror_stack_is_empty(ms) && ms.meta_id == RT_META_ID_INVALID {
+        if rt_consume_fuzz_fault(mut b, FUZZ_FAULT_SET_PLAYER_SLOT) {
             return false
         }
         if rt_bridge_has_cmd_ring(b) {
@@ -2315,6 +2540,9 @@ priv fn rtw_set_player_slot(
         if !world_mirror.set_player_slot(mut b.world_mirror.players, eid, slot.to_u8(), ms, player.inv_gen) {
             return false
         }
+        if prev.item_hash != ms.item_hash || prev.meta_id != ms.meta_id {
+            rtw_clear_player_slot_mid1(mut b.world_mirror.players, eid, slot)
+        }
         if eid == b.local_player_entity_id {
             b.inv.slots[su] = rt_inv_slot_from_mirror(ms)
         }
@@ -2324,6 +2552,25 @@ priv fn rtw_set_player_slot(
             return false
         }
         if su >= b.sim.players[idx].inv.len() {
+            return false
+        }
+        let prev: marrow.StackHandle = b.sim.players[idx].inv[su]
+        if !marrow.stack_handle_is_empty(prev)
+            && (prev.aux_val & 0xFFFF_FFFFu64).to_u32() == RT_META_ID_INVALID
+        {
+            return false
+        }
+        if !marrow.stack_handle_is_empty(stack) {
+            let in_meta: u32 = (stack.aux_val & 0xFFFF_FFFFu64).to_u32()
+            if in_meta == RT_META_ID_INVALID || stack.amount > RT_VANILLA_MAX_STACK_HARD.to_i64() {
+                return false
+            }
+            let limit: i32 = rtw_resolve_offline_max_stack(mut b, stack.key.bits, in_meta)
+            if stack.amount > limit.to_i64() {
+                return false
+            }
+        }
+        if rt_consume_fuzz_fault(mut b, FUZZ_FAULT_SET_PLAYER_SLOT) {
             return false
         }
         if rt_bridge_has_cmd_ring(b) {
@@ -2347,24 +2594,62 @@ priv fn rtw_set_carried(
     stack: marrow.StackHandle,
 ) -> bool needs { sys.SysC } {
     if rt_bridge_uses_live_world(b) {
+        if b.player_item_details_ring_addr != 0u64 {
+            let _pid: u32 = rt_sync_player_item_details_from_bridge(mut b)
+        }
         let eid: u64 = rt_resolve_player_entity_id(b, player_id)
         let .Some(player) = world_mirror.get_player(b.world_mirror.players, eid) else {
             return false
         }
+        let carried_slot: u16 = world_mirror.PLAYER_CARRIED_SLOT.to_u16()
         let prev: world_mirror.MirrorStack = player.slots[world_mirror.PLAYER_CARRIED_SLOT]
-        if !world_mirror.mirror_stack_is_empty(prev) && prev.meta_id == RT_META_ID_INVALID {
+        if !world_mirror.mirror_stack_is_empty(prev) {
+            if prev.meta_id == RT_META_ID_INVALID {
+                return false
+            }
+            if prev.meta_id == 0u32 {
+                if rtw_slot_known_max_stack(b.world_mirror.players, eid, carried_slot, prev) is .Some(pms) {
+                    rt_record_known_item_max_stack(mut b, prev.item_hash, 0u32, pms)
+                }
+            }
+        }
+        let ms: world_mirror.MirrorStack = if marrow.stack_handle_is_empty(stack) {
+            world_mirror.mirror_stack_empty()
+        } else {
+            let in_meta: u32 = (stack.aux_val & 0xFFFF_FFFFu64).to_u32()
+            if in_meta == RT_META_ID_INVALID || stack.amount > RT_VANILLA_MAX_STACK_HARD.to_i64() {
+                return false
+            }
+            let known: Option<i32> = rtw_resolve_player_max_stack(
+                mut b,
+                eid,
+                player,
+                carried_slot,
+                prev,
+                stack.key.bits,
+                in_meta,
+            )
+            let limit: i32 = match known {
+                .Some(k) => rtw_clamp_max_stack_hard(k),
+                .None => if in_meta == 0u32 { world_mirror.DEFAULT_MAX_STACK } else { RT_VANILLA_MAX_STACK_HARD },
+            }
+            if stack.amount > limit.to_i64() {
+                return false
+            }
+            let store_max: i32 = match known {
+                .Some(k) => rtw_clamp_max_stack_hard(k),
+                .None => if stack.amount > world_mirror.DEFAULT_MAX_STACK.to_i64() {
+                    RT_VANILLA_MAX_STACK_HARD
+                } else {
+                    world_mirror.DEFAULT_MAX_STACK
+                },
+            }
+            rt_handle_to_mirror_stack(stack, store_max)
+        }
+        if !world_mirror.mirror_stack_is_empty(ms) && ms.meta_id == RT_META_ID_INVALID {
             return false
         }
-        let max_stack: i32 = if !world_mirror.mirror_stack_is_empty(prev)
-            && prev.item_hash == stack.key.bits
-            && prev.max_stack > 0i32
-        {
-            prev.max_stack
-        } else {
-            world_mirror.DEFAULT_MAX_STACK
-        }
-        let ms: world_mirror.MirrorStack = rt_handle_to_mirror_stack(stack, max_stack)
-        if !world_mirror.mirror_stack_is_empty(ms) && ms.meta_id == RT_META_ID_INVALID {
+        if rt_consume_fuzz_fault(mut b, FUZZ_FAULT_SET_CARRIED) {
             return false
         }
         if rt_bridge_has_cmd_ring(b) {
@@ -2382,12 +2667,34 @@ priv fn rtw_set_carried(
         ) {
             return false
         }
+        if prev.item_hash != ms.item_hash || prev.meta_id != ms.meta_id {
+            rtw_clear_player_slot_mid1(mut b.world_mirror.players, eid, carried_slot)
+        }
         if eid == b.local_player_entity_id {
             b.inv.carried = rt_inv_slot_from_mirror(ms)
         }
         true
     } else {
         let .Some(idx) = rt_find_player_idx(b.sim, player_id) else {
+            return false
+        }
+        let prev: marrow.StackHandle = b.sim.players[idx].cursor
+        if !marrow.stack_handle_is_empty(prev)
+            && (prev.aux_val & 0xFFFF_FFFFu64).to_u32() == RT_META_ID_INVALID
+        {
+            return false
+        }
+        if !marrow.stack_handle_is_empty(stack) {
+            let in_meta: u32 = (stack.aux_val & 0xFFFF_FFFFu64).to_u32()
+            if in_meta == RT_META_ID_INVALID || stack.amount > RT_VANILLA_MAX_STACK_HARD.to_i64() {
+                return false
+            }
+            let limit: i32 = rtw_resolve_offline_max_stack(mut b, stack.key.bits, in_meta)
+            if stack.amount > limit.to_i64() {
+                return false
+            }
+        }
+        if rt_consume_fuzz_fault(mut b, FUZZ_FAULT_SET_CARRIED) {
             return false
         }
         if rt_bridge_has_cmd_ring(b) {
@@ -2469,6 +2776,9 @@ priv fn rtw_drop_item(
     {
         return ai.ENTITY_NULL
     }
+    if rt_consume_fuzz_fault(mut b, FUZZ_FAULT_DROP_ITEM) {
+        return ai.ENTITY_NULL
+    }
     if rt_bridge_has_cmd_ring(b) {
         let payload: [u8; 32] = [0u8; 32]
         wire.put_u16_le(mut payload, 0u64, (dim & 0xFFFFi32).to_u16())
@@ -2537,6 +2847,9 @@ priv fn rtw_open_screen(
     y: i32,
     z: i32,
 ) -> bool needs { sys.SysC } {
+    if is_reserved_builtin_screen_id(screen_id) {
+        return false
+    }
     let live: bool = rt_bridge_uses_live_world(b)
     let sim_idx: u64 = if live {
         let eid: u64 = rt_resolve_player_entity_id(b, player_id)
@@ -2589,8 +2902,14 @@ priv fn rtw_save_blob(mut b: HostBridge, key: u64, data: [u8]) -> bool {
         let .Some((slot, mod_id)) = rt_resolve_active_save_slot(b) else {
             return false
         }
+        if rt_consume_fuzz_fault(mut b, FUZZ_FAULT_SAVE_BLOB) {
+            return false
+        }
         rt_save_blob_put_store(mut b.save_blobs, mut b.dirty_saves, slot, mod_id, key, data)
     } else {
+        if rt_consume_fuzz_fault(mut b, FUZZ_FAULT_SAVE_BLOB) {
+            return false
+        }
         let copy: Vec<u8> = rt_copy_slice_to_vec(data)
         b.sim.save_blobs.insert(key, move copy)
         true
@@ -3568,8 +3887,18 @@ priv fn rtw_push_close_screen_cmd(b: HostBridge, player_id: u32, flags: u16) -> 
 /// Opens mod screen `screen_id` for the local client on `b`, emitting `wire.CMD_OPEN_SCREEN`
 /// (`flags = 1`, player `0`) first when a command ring is attached, and frees the cursor. Returns
 /// `false` without changing anything when `screen_id` is `0` (reserved here, unlike
-/// `WorldWrite.open_screen`, which accepts `0`), a screen is open, or the ring is full.
+/// `WorldWrite.open_screen`, which accepts `0`), `screen_id >= BUILTIN_SCREEN_MIN`
+/// (`0xFF00`, reserved for built-in runtime screens), a screen is open, or the ring is full.
 pub fn rtw_open_local_screen(mut b: HostBridge, screen_id: u16) -> bool needs { sys.SysC } {
+    if screen_id == 0u16 || is_reserved_builtin_screen_id(screen_id) {
+        return false
+    }
+    rtw_open_local_screen_unchecked(mut b, screen_id)
+}
+
+/// Internal local-screen opener shared by `rtw_open_local_screen` and `builtin_ui.blood`
+/// (allows reserved `0xFF00+` built-in runtime screen IDs).
+priv fn rtw_open_local_screen_unchecked(mut b: HostBridge, screen_id: u16) -> bool needs { sys.SysC } {
     if screen_id == 0u16 || b.screen_open || rt_bridge_has_marrow_screen(b) {
         return false
     }
@@ -3611,6 +3940,9 @@ pub fn rtw_close_screen(mut b: HostBridge) -> bool needs { sys.SysC } {
 /// close a vanilla container screen. Returns `false`, changing nothing, when neither is open or the
 /// command ring rejects the command.
 pub fn rtw_close_local_screen(mut b: HostBridge) -> bool needs { sys.SysC } {
+    if rt_bridge_has_marrow_screen(b) && b.active_screen_id >= BUILTIN_SCREEN_MIN.to_u32() {
+        return false
+    }
     let shown: u32 = if b.frame_addr != 0u64 {
         raw_read_u32(b.frame_addr + wire.HF_MC_SCREEN_OPEN)
     } else {
@@ -5543,6 +5875,9 @@ priv fn rtw_scoped_cfg_key(mod_id: str, key: str) -> str {
 
 priv fn rtw_save_cfg_set(mut b: HostBridge, mod_id: str, key: str, val: str) {
     if mod_id.len() == 0u64 {
+        if rt_is_host_only_cfg_key(key) {
+            return
+        }
         if key.starts_with("bloodstream.") {
             b.shader_cfg_dirty = true
         }

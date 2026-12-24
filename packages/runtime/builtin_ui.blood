@@ -1,0 +1,436 @@
+namespace runtime
+
+// Built-in runtime screen spine: reserved `0xFF00+` `MarrowScreen` IDs,
+// strictly achromatic neutral-deepslate `StudioTheme` tokens matching
+// `DESIGN_BIBLE.md`, 1-tick deferred open (so `ChatScreen`'s trailing
+// `setScreen(null)` cannot swallow `/mod` or `/marrow`), host-close sync,
+// zero-tax active-hook gating, and subsystem draw dispatch.
+//
+// Each subsystem block (`PACK`, `XRAY`, `SIM`, `MOD`, `WORKBENCH`) is separated
+// by a 5-line comment divider so parallel subsystem PRs merge cleanly with zero
+// adjacent-line conflicts.
+
+/// Lowest `MarrowScreen` ID reserved exclusively for built-in runtime screens.
+/// Mods passing `screen_id >= BUILTIN_SCREEN_MIN` to `open_screen` or
+/// `open_local_screen` are rejected with `false`.
+pub const BUILTIN_SCREEN_MIN: u16 = 0xFF00u16
+
+/// Reserved built-in `MarrowScreen` ID for the Mod Workbench (`0xFF01`).
+pub const SCREEN_WORKBENCH: u16 = 0xFF01u16
+
+/// Reserved built-in `MarrowScreen` ID for Timeline and offline Catch-Up (`0xFF02`).
+pub const SCREEN_TIMELINE: u16 = 0xFF02u16
+
+/// Canonical `0xRRGGBBAA` outer pixel outline (`#060606`).
+pub const BUILTIN_COL_OUTLINE: u32 = 0x060606FFu32
+
+/// Canonical `0xRRGGBBAA` raised neutral-deepslate panel face (`#222222`).
+pub const BUILTIN_COL_PANEL_BG: u32 = 0x222222FFu32
+
+/// Canonical `0xRRGGBBAA` raised panel top-left highlight bevel (`#3E3E3E`).
+pub const BUILTIN_COL_PANEL_BEVEL_TL: u32 = 0x3E3E3EFFu32
+
+/// Canonical `0xRRGGBBAA` raised panel bottom-right shadow bevel (`#121212`).
+pub const BUILTIN_COL_PANEL_BEVEL_BR: u32 = 0x121212FFu32
+
+/// Canonical `0xRRGGBBAA` recessed inset well background (`#141414`).
+pub const BUILTIN_COL_WELL_BG: u32 = 0x141414FFu32
+
+/// Canonical `0xRRGGBBAA` recessed well top-left shadow bevel (`#090909`).
+pub const BUILTIN_COL_WELL_BEVEL_TL: u32 = 0x090909FFu32
+
+/// Canonical `0xRRGGBBAA` recessed well bottom-right rim bevel (`#383838`).
+pub const BUILTIN_COL_WELL_BEVEL_BR: u32 = 0x383838FFu32
+
+/// Canonical `0xRRGGBBAA` text input background (`#101010`).
+pub const BUILTIN_COL_INPUT_BG: u32 = 0x101010FFu32
+
+/// Canonical `0xRRGGBBAA` text input idle border (`#4A4A4A`).
+pub const BUILTIN_COL_INPUT_BORDER: u32 = 0x4A4A4AFFu32
+
+/// Canonical `0xRRGGBBAA` text input focused border (`#F2F2EF`).
+pub const BUILTIN_COL_INPUT_FOCUS: u32 = 0xF2F2EFFFu32
+
+/// Canonical `0xRRGGBBAA` secondary beveled button idle face (`#343434`).
+pub const BUILTIN_COL_BTN_IDLE: u32 = 0x343434FFu32
+
+/// Canonical `0xRRGGBBAA` secondary beveled button hover face (`#444444`).
+pub const BUILTIN_COL_BTN_HOVER: u32 = 0x444444FFu32
+
+/// Canonical `0xRRGGBBAA` single primary CTA crimson accent (`#B81D34`).
+pub const BUILTIN_COL_ACCENT: u32 = 0xB81D34FFu32
+
+/// Canonical `0xRRGGBBAA` primary CTA crimson hover face (`#CF253E`).
+pub const BUILTIN_COL_ACCENT_HOVER: u32 = 0xCF253EFFu32
+
+/// Canonical `0xRRGGBBAA` primary warm-bone ink (`#F2F2EF`).
+pub const BUILTIN_COL_INK_PRIMARY: u32 = 0xF2F2EFFFu32
+
+/// Canonical `0xRRGGBBAA` secondary warm-bone ink (`#B5B5B0`).
+pub const BUILTIN_COL_INK_SECONDARY: u32 = 0xB5B5B0FFu32
+
+/// Canonical `0xRRGGBBAA` muted warm-bone ink (`#80807C`).
+pub const BUILTIN_COL_INK_MUTED: u32 = 0x80807CFFu32
+
+/// Canonical `0xRRGGBBAA` flowing / OK status color (`#6BD586`).
+pub const BUILTIN_COL_STATUS_OK: u32 = 0x6BD586FFu32
+
+/// Canonical `0xRRGGBBAA` starved / warning status color (`#F2CF76`).
+pub const BUILTIN_COL_STATUS_WARN: u32 = 0xF2CF76FFu32
+
+/// Canonical `0xRRGGBBAA` backstuffed / error status color (`#F17471`).
+pub const BUILTIN_COL_STATUS_ERR: u32 = 0xF17471FFu32
+
+/// Canonical `0xRRGGBBAA` idle status color (`#80807C`).
+pub const BUILTIN_COL_STATUS_IDLE: u32 = 0x80807CFFu32
+
+/// Canonical `0xRRGGBBAA` quarantined status color (`#B81D34`).
+pub const BUILTIN_COL_STATUS_QUARANTINED: u32 = 0xB81D34FFu32
+
+/// Canonical `0xRRGGBBAA` translucent HUD overlay plate (`rgba(16, 10, 18, 0.85)`).
+pub const BUILTIN_COL_HUD_PLATE: u32 = 0x100A12D9u32
+
+/// Canonical `0xRRGGBBAA` flat modal backdrop / alternate HUD plate (`rgba(0, 0, 0, 0.58)`).
+pub const BUILTIN_COL_BACKDROP: u32 = 0x00000094u32
+
+/// Canonical `0xRRGGBBAA` crisp `1px` HUD overlay plate border (`#3E3E3E`).
+pub const BUILTIN_COL_HUD_BORDER: u32 = 0x3E3E3EFFu32
+
+/// Returns `true` when `screen_id` falls in the reserved built-in range (`>= 0xFF00`).
+@inline
+@budget(max_heap_allocs: 0)
+pub fn is_reserved_builtin_screen_id(screen_id: u16) -> bool {
+    screen_id >= BUILTIN_SCREEN_MIN
+}
+
+/// Returns `true` when `screen_id` is a registered built-in runtime screen ID.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn is_known_builtin_screen_id(screen_id: u16) -> bool {
+    screen_id == SCREEN_WORKBENCH || screen_id == SCREEN_TIMELINE
+}
+
+/// Returns the strictly achromatic neutral-deepslate `kit_studio.StudioTheme`
+/// override for built-in runtime screens, leaving `StudioTheme.dark()` untouched.
+@budget(max_heap_allocs: 0)
+pub fn builtin_studio_theme() -> kit_studio.StudioTheme {
+    let base: theme.ThemeTokens = theme.vanilla_dark()
+    let studio: theme.ThemeTokens = theme.studio_dark()
+    kit_studio.StudioTheme {
+        tokens: theme.ThemeTokens {
+            surface_bg: BUILTIN_COL_PANEL_BG,
+            surface_1: BUILTIN_COL_INPUT_BG,
+            surface_2: BUILTIN_COL_BTN_IDLE,
+            surface_3: BUILTIN_COL_BTN_HOVER,
+            bevel_light: BUILTIN_COL_PANEL_BEVEL_TL,
+            bevel_dark: BUILTIN_COL_PANEL_BEVEL_BR,
+            border_outer: BUILTIN_COL_OUTLINE,
+            border_inner: BUILTIN_COL_INPUT_BORDER,
+            border_focus: BUILTIN_COL_INPUT_FOCUS,
+            text_primary: BUILTIN_COL_INK_PRIMARY,
+            text_secondary: BUILTIN_COL_INK_SECONDARY,
+            text_muted: BUILTIN_COL_INK_MUTED,
+            text_disabled: BUILTIN_COL_INK_MUTED,
+            text_shadow: BUILTIN_COL_OUTLINE,
+            accent: BUILTIN_COL_ACCENT,
+            accent_hover: BUILTIN_COL_ACCENT_HOVER,
+            accent_text: BUILTIN_COL_INK_PRIMARY,
+            success: BUILTIN_COL_STATUS_OK,
+            warning: BUILTIN_COL_STATUS_WARN,
+            danger: BUILTIN_COL_STATUS_ERR,
+            slot_bg: BUILTIN_COL_WELL_BG,
+            slot_hover: 0xFFFFFF20u32,
+            slot_bevel_dark: BUILTIN_COL_WELL_BEVEL_TL,
+            slot_bevel_light: BUILTIN_COL_WELL_BEVEL_BR,
+            tooltip_bg: BUILTIN_COL_HUD_PLATE,
+            tooltip_border_top: BUILTIN_COL_HUD_BORDER,
+            tooltip_border_bottom: BUILTIN_COL_PANEL_BEVEL_BR,
+            gauge_energy: studio.gauge_energy,
+            gauge_heat: studio.gauge_heat,
+            gauge_water: studio.gauge_water,
+            gauge_steam: studio.gauge_steam,
+            radius_sm: 0u8,
+            radius_md: 0u8,
+            radius_lg: 0u8,
+            slot_px: base.slot_px,
+            pad_sm: 2u8,
+            pad_md: 4u8,
+            pad_lg: 8u8,
+            row_h: 28u8,
+            use_bevels: true,
+        },
+    }
+}
+
+/// Resolves the built-in `kit_studio.StudioTheme` for `mode`, honoring `.HighContrast`.
+@budget(max_heap_allocs: 0)
+pub fn builtin_studio_theme_for_mode(mode: theme.ThemeMode) -> kit_studio.StudioTheme {
+    match mode {
+        .HighContrast => kit_studio.StudioTheme.high_contrast(),
+        .Dark => builtin_studio_theme(),
+        .Light => builtin_studio_theme(),
+    }
+}
+
+/// Returns the extra client hook bits required by built-in UI overlays and screens.
+/// Returns `0` when all built-in overlays/screens are closed and idle (zero-tax).
+@budget(max_heap_allocs: 0)
+pub fn rt_builtin_ui_extra_hooks(core: RuntimeCore) -> u64 {
+    if (core.host_flags & wire.HOST_FLAG_SERVER) != 0u32 {
+        return 0u64
+    }
+    let extra: u64 = 0u64
+    if core.xray_enabled {
+        extra = extra
+            | wire.HOOK_WORLD_RENDER_INSTANCED
+            | wire.HOOK_HUD_2D
+            | wire.HOOK_FRAME_BEGIN
+            | wire.HOOK_FRAME_END
+    }
+    if core.builtin_screen != 0u16 || core.pending_builtin_screen != 0u16 {
+        extra = extra
+            | wire.HOOK_HUD_2D
+            | wire.HOOK_INPUT
+            | wire.HOOK_FRAME_BEGIN
+            | wire.HOOK_FRAME_END
+            | wire.HOOK_CLIENT_TICK
+    } else if core.prev_builtin_screen_open {
+        // Stay armed for one frame on close so HOOK_HUD_2D emits OUT_GRAB_CURSOR.
+        extra = extra | wire.HOOK_HUD_2D | wire.HOOK_FRAME_BEGIN | wire.HOOK_FRAME_END
+    }
+    if core.wb_toast_active {
+        extra = extra | wire.HOOK_HUD_2D | wire.HOOK_FRAME_BEGIN | wire.HOOK_FRAME_END
+    }
+    extra
+}
+
+/// Returns `true` when a live focused text input exists, including on an open
+/// built-in screen rendered while vanilla `F1` (`hud_hidden`) is active.
+priv fn rt_has_live_focused_input_for(core: RuntimeCore) -> bool needs { RtC } {
+    if core.builtin_screen != 0u16 {
+        rt_ui_wants_text_input()
+    } else {
+        rt_has_live_focused_input()
+    }
+}
+
+/// Queues a 1-tick deferred open for a registered built-in screen and refreshes
+/// the active hooks mask so `HOOK_CLIENT_TICK` fires even with zero mods loaded.
+priv fn rt_builtin_ui_request_open(mut core: RuntimeCore, screen_id: u16) needs { sys.SysC, RtC } {
+    if !is_known_builtin_screen_id(screen_id) || (core.host_flags & wire.HOST_FLAG_SERVER) != 0u32 {
+        return
+    }
+    core.pending_builtin_screen = screen_id
+    if core.initialized {
+        rt_refresh_active_hooks_mask(mut core, core.frame_addr)
+    }
+}
+
+/// Cancels any pending built-in screen open and closes an active built-in screen.
+/// Returns `false` only if the attached command ring rejects `CMD_OPEN_SCREEN(0)`.
+priv fn rt_builtin_ui_request_close(mut core: RuntimeCore) -> bool needs { sys.SysC, RtC } {
+    let had_pending: bool = core.pending_builtin_screen != 0u16
+    core.pending_builtin_screen = 0u16
+    let active: u16 = core.builtin_screen
+    if active == 0u16 {
+        if had_pending && core.initialized {
+            rt_refresh_active_hooks_mask(mut core, core.frame_addr)
+        }
+        return true
+    }
+    let bh: u64 = bridge_handle()
+    if bh != 0u64 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let owns_bridge: bool = rt_bridge_has_marrow_screen(b_sl[0u64])
+            && b_sl[0u64].active_screen_id == active.to_u32()
+        let ok: bool = if owns_bridge {
+            rtw_close_screen(mut b_sl[0u64])
+        } else {
+            true
+        }
+        rt_box_put<HostBridge>(bh, move b_bx)
+        if !ok {
+            return false
+        }
+    }
+    core.builtin_screen = 0u16
+    let shown_now: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_MC_SCREEN_OPEN)
+    wire.put_u32_le(mut core.frame.bytes, wire.HF_MC_SCREEN_OPEN, shown_now & (~RT_MC_SCREEN_MARROW))
+    rt_clear_ui_focus()
+    core.hud_focus_slot = NO_ACTIVE_MOD_SLOT
+    rt_release_focused_captured_keys(mut core)
+    if core.initialized {
+        rt_refresh_active_hooks_mask(mut core, core.frame_addr)
+    }
+    true
+}
+
+/// Clears `core.builtin_screen` when the host replaced or closed the underlying
+/// `MarrowScreen` (for example on `DeathScreen` or disconnect).
+priv fn rt_builtin_ui_sync_from_bridge(mut core: RuntimeCore, frame_addr: u64) needs { sys.SysC, RtC } {
+    if core.builtin_screen == 0u16 {
+        return
+    }
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 {
+        return
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    let still_open: bool = rt_bridge_has_marrow_screen(b_sl[0u64])
+        && b_sl[0u64].active_screen_id == core.builtin_screen.to_u32()
+    if !still_open {
+        core.builtin_screen = 0u16
+        let next_mask: u64 = rt_compute_active_hooks_for_bridge(core, b_sl[0u64])
+        rt_box_put<HostBridge>(bh, move b_bx)
+        if next_mask != core.active_hooks_mask {
+            core.active_hooks_mask = next_mask
+            write_active_mask(frame_addr, next_mask)
+        }
+        return
+    }
+    rt_box_put<HostBridge>(bh, move b_bx)
+}
+
+/// Steps the 1-tick deferred built-in screen open on `HOOK_CLIENT_TICK`.
+/// Waits until `HF_MC_SCREEN_OPEN == 0` so `ChatScreen` closing cannot swallow it.
+/// Returns any extra `wire.OUT_*` flags (such as `OUT_UNGRAB_CURSOR`).
+priv fn rt_builtin_ui_tick(mut core: RuntimeCore, frame_addr: u64) -> u32 needs { sys.SysC, RtC } {
+    if (core.host_flags & wire.HOST_FLAG_SERVER) != 0u32 {
+        core.builtin_screen = 0u16
+        core.pending_builtin_screen = 0u16
+        return 0u32
+    }
+    if core.builtin_screen != 0u16 {
+        rt_builtin_ui_sync_from_bridge(mut core, frame_addr)
+    }
+    let target: u16 = core.pending_builtin_screen
+    if target == 0u16 {
+        return 0u32
+    }
+    if !is_known_builtin_screen_id(target) {
+        core.pending_builtin_screen = 0u16
+        rt_refresh_active_hooks_mask(mut core, frame_addr)
+        return 0u32
+    }
+    if core.builtin_screen == target {
+        core.pending_builtin_screen = 0u16
+        return 0u32
+    }
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 {
+        return 0u32
+    }
+    // Switching between two built-in screens closes the current one first and
+    // opens the target on the next client tick once the host clears HF_MC_SCREEN_OPEN.
+    if core.builtin_screen != 0u16 {
+        let b_cl_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_cl_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_cl_bx)
+        let closed: bool = rtw_close_screen(mut b_cl_sl[0u64])
+        let cl_flags: u32 = b_cl_sl[0u64].out_flags
+        b_cl_sl[0u64].out_flags = 0u32
+        rt_box_put<HostBridge>(bh, move b_cl_bx)
+        if closed {
+            core.builtin_screen = 0u16
+            let shown_now: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_MC_SCREEN_OPEN)
+            wire.put_u32_le(mut core.frame.bytes, wire.HF_MC_SCREEN_OPEN, shown_now & (~RT_MC_SCREEN_MARROW))
+            rt_clear_ui_focus()
+            core.hud_focus_slot = NO_ACTIVE_MOD_SLOT
+            rt_release_focused_captured_keys(mut core)
+        }
+        return cl_flags
+    }
+    let shown: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_MC_SCREEN_OPEN)
+    if shown != 0u32 {
+        return 0u32
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    let opened: bool = rtw_open_local_screen_unchecked(mut b_sl[0u64], target)
+    let extra_flags: u32 = if opened {
+        let fl: u32 = b_sl[0u64].out_flags
+        b_sl[0u64].out_flags = 0u32
+        fl
+    } else {
+        0u32
+    }
+    if opened {
+        core.builtin_screen = target
+        core.pending_builtin_screen = 0u16
+        let next_mask: u64 = rt_compute_active_hooks_for_bridge(core, b_sl[0u64])
+        rt_box_put<HostBridge>(bh, move b_bx)
+        if next_mask != core.active_hooks_mask {
+            core.active_hooks_mask = next_mask
+            write_active_mask(frame_addr, next_mask)
+        }
+        return extra_flags
+    }
+    rt_box_put<HostBridge>(bh, move b_bx)
+    0u32
+}
+
+/// Pushes deferred character/key input into `ctx` and renders active built-in
+/// runtime HUD overlays and `0xFF00+` screens under `owner_mod = "marrow"`.
+///
+/// Called from `HOOK_HUD_2D` after dynamic mod dispatch and before
+/// `rt_prune_stale_ctx_focus` / `rt_wants_text_input` so focused built-in inputs
+/// drive `OUT_TEXT_INPUT` and appear in `GET /tree`.
+priv fn rt_builtin_ui_draw(
+    mut core: RuntimeCore,
+    mut ctx: ui.UiContext,
+    hud_hidden: bool,
+    log_w: f32,
+    log_h: f32,
+    push_deferred_input: bool,
+) needs { sys.SysC, RtC } {
+    if push_deferred_input {
+        let tci: u64 = 0u64
+        while tci < core.typed_chars.len() {
+            ui.push_char_input(mut ctx, core.typed_chars[tci])
+            tci += 1u64
+        }
+        let tki: u64 = 0u64
+        while tki < core.typed_keys.len() {
+            ui.push_key_input(mut ctx, core.typed_keys[tki])
+            tki += 1u64
+        }
+    }
+    let prev_owner: str = ctx.owner_mod.clone()
+    ui.set_owner_mod(mut ctx, "marrow")
+    let _w: f32 = log_w
+    let _h: f32 = log_h
+    let _hidden: bool = hud_hidden
+
+    // =========================================================================
+    // [SECTION: PACK] - Built-in HUD/UI overlays for pack swap and sync.
+    // Keep this 5-line divider intact so parallel subsystem merges stay clean.
+    // Pre-world consent uses the native vanilla Screen; none drawn here yet.
+    // =========================================================================
+
+    // =========================================================================
+    // [SECTION: XRAY] - Built-in PortBus X-Ray HUD plate (when !hud_hidden).
+    // Keep this 5-line divider intact so parallel subsystem merges stay clean.
+    // Gate strictly on core.xray_enabled && !hud_hidden.
+    // =========================================================================
+
+    // =========================================================================
+    // [SECTION: SIM] - Built-in Timeline / Catch-Up screen (SCREEN_TIMELINE).
+    // Keep this 5-line divider intact so parallel subsystem merges stay clean.
+    // Gate strictly on core.builtin_screen == SCREEN_TIMELINE (0xFF02).
+    // =========================================================================
+
+    // =========================================================================
+    // [SECTION: MOD] - Built-in overlays for /mod command status.
+    // Keep this 5-line divider intact so parallel subsystem merges stay clean.
+    // None drawn here yet.
+    // =========================================================================
+
+    // =========================================================================
+    // [SECTION: WORKBENCH] - Mod Workbench screen (0xFF01) and active-job toast.
+    // Keep this 5-line divider intact so parallel subsystem merges stay clean.
+    // Gate on core.builtin_screen == SCREEN_WORKBENCH or core.wb_toast_active.
+    // =========================================================================
+
+    ui.set_owner_mod(mut ctx, prev_owner)
+}

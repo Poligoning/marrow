@@ -382,7 +382,11 @@ priv layer RuntimeHost(h: u64): RtHost needs { sys.SysC } {
         let b_bx2: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
         defer rt_box_put<HostBridge>(h, move b_bx2)
         let b_sl2: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx2)
-        b_sl2[0u64].frame_index
+        if b_sl2[0u64].is_server_hook {
+            b_sl2[0u64].server_tick
+        } else {
+            b_sl2[0u64].frame_index
+        }
     }
     fn dt() -> f32 {
         let b_bx3: std.Box<HostBridge> = rt_box_take<HostBridge>(h)

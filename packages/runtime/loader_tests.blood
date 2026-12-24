@@ -8115,17 +8115,28 @@ test "open_local_screen mrt_svc_dispatch rejects bad args, small out, and server
         b_cli.is_server_hook = false
         rt_slot_put<HostBridge>(bh, move b_cli)
 
-        // Valid max u16 screen id succeeds on a client hook without leaking into sim state.
+        // Reserved built-in screen IDs (0xFF00..=0xFFFF) are rejected with false for mods.
+        let got: [u8; 1] = [1u8; 1]
+        raw_write_u32(in_addr, 0xFF00u32)
+        assert mrt_svc_dispatch(abi_vtable.SVC_UI, 0u64, slot, marrow.OP_UI_OPEN_LOCAL_SCREEN, in_addr, 4u32, out_addr, 1u32) == 1i32
+        sys.SysC.msys_mem_copy(out_addr, mut got)
+        assert got[0u64] == 0u8
         raw_write_u32(in_addr, 0xFFFFu32)
         assert mrt_svc_dispatch(abi_vtable.SVC_UI, 0u64, slot, marrow.OP_UI_OPEN_LOCAL_SCREEN, in_addr, 4u32, out_addr, 1u32) == 1i32
-        let got: [u8; 1] = [0u8; 1]
+        sys.SysC.msys_mem_copy(out_addr, mut got)
+        assert got[0u64] == 0u8
+        assert dual_ring_cmd_pop(cc, mut buf).is_none()
+
+        // Valid max mod-usable screen id (0xFEFF) succeeds on a client hook without leaking into sim state.
+        raw_write_u32(in_addr, 0xFEFFu32)
+        assert mrt_svc_dispatch(abi_vtable.SVC_UI, 0u64, slot, marrow.OP_UI_OPEN_LOCAL_SCREEN, in_addr, 4u32, out_addr, 1u32) == 1i32
         sys.SysC.msys_mem_copy(out_addr, mut got)
         assert got[0u64] == 1u8
         let .Some((op, flags, len)) = dual_ring_cmd_pop(cc, mut buf) else { assert false; return }
         assert op == wire.CMD_OPEN_SCREEN && flags == 1u16 && len == 16u64
-        assert wire.get_u16_le(buf, 2u64) == 0xFFFFu16
+        assert wire.get_u16_le(buf, 2u64) == 0xFEFFu16
         let b_after: HostBridge = rt_slot_take<HostBridge>(bh)
-        assert b_after.active_screen_id == 0xFFFFu32 && b_after.screen_open
+        assert b_after.active_screen_id == 0xFEFFu32 && b_after.screen_open
         assert !b_after.sim.gui_screen_open && b_after.sim.gui_screen_id == 0u32
         rt_slot_put<HostBridge>(bh, move b_after)
     }

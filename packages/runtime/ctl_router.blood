@@ -1,0 +1,665 @@
+namespace runtime
+
+// Binary-safe host-only `marrow.ctl.*` control router, additive `marrow_query`
+// opcodes `22..31` (kept outside `AbiSchema` so `ABI_SCHEMA_HASH` stays frozen),
+// public feature-config hooks, control-poll extension hooks, and shutdown hooks
+// for lazily boxed runtime extension slots (`8..12`).
+//
+// Each subsystem block (`PACK`, `XRAY`, `SIM`, `MOD`, `WORKBENCH`) is separated
+// by a 5-line comment divider so parallel subsystem PRs merge cleanly with zero
+// adjacent-line conflicts.
+
+/// Prefix identifying host-only `marrow_set_config` control calls.
+pub const CTL_KEY_PREFIX: str = "marrow.ctl."
+
+/// Byte length of `CTL_KEY_PREFIX` (`"marrow.ctl."`).
+priv const CTL_KEY_PREFIX_LEN: u64 = 11u64
+
+/// Maximum accepted byte length for a `marrow.ctl.*` key name.
+priv const CTL_MAX_KEY_BYTES: u64 = 256u64
+
+/// Return code for a successful `marrow.ctl.*` operation.
+pub const CTL_OK: i32 = 0i32
+
+/// Return code for malformed ABI pointers, lengths, or key encoding in `marrow.ctl.*`.
+pub const CTL_ERR_BAD_ARG: i32 = -1i32
+
+/// Return code for a syntactically invalid or out-of-range `marrow.ctl.*` payload.
+pub const CTL_ERR_INVALID: i32 = -2i32
+
+/// Return code when a `marrow.ctl.*` call or host-only config key is denied or locked.
+pub const CTL_ERR_DENIED: i32 = -3i32
+
+/// Return code when a `marrow.ctl.*` key or feature config provider is not yet wired.
+pub const CTL_ERR_UNSUPPORTED: i32 = -4i32
+
+/// Additive `marrow_query` opcode `22`: 16-byte LE `(total_loaded, warn_at, hard_cap, os_limit)` `cdylib` budget.
+pub const QUERY_CDYLIB_BUDGET: u64 = 22u64
+
+/// Additive `marrow_query` opcode `23`: UTF-8 JSON pack-swap and revision-ring status snapshot.
+pub const QUERY_PACK_SWAP_STATUS_JSON: u64 = 23u64
+
+/// Additive `marrow_query` opcode `24`: raw `SECT_CONTENT_DEFS` bytes for a single `.clot` slot (`arg` in `0..255`).
+pub const QUERY_CLOT_SLOT_MCNT: u64 = 24u64
+
+/// Additive `marrow_query` opcode `25`: UTF-8 JSON `PortBus` X-Ray telemetry and per-mod tick timing summary.
+pub const QUERY_XRAY_JSON: u64 = 25u64
+
+/// Additive `marrow_query` opcode `26`: raw `MXR1` binary snapshot built by `marrow.ctl.xray.snap_build` (`0` if none).
+pub const QUERY_XRAY_SNAP: u64 = 26u64
+
+/// Additive `marrow_query` opcode `27`: UTF-8 JSON timeline snapshots, active catch-up job, and last receipt.
+pub const QUERY_TIMELINE_JSON: u64 = 27u64
+
+/// Additive `marrow_query` opcode `28`: claims the next queued UI-initiated timeline action as UTF-8 JSON (`0` if empty).
+pub const QUERY_TIMELINE_ACTION: u64 = 28u64
+
+/// Additive `marrow_query` opcode `29`: claims the next parked pack load, rollback, or unload request as UTF-8 JSON (`0` if empty).
+pub const QUERY_AGENT_PACK_LOAD: u64 = 29u64
+
+/// Additive `marrow_query` opcode `30`: claims the next queued local client system-chat notice (`0` if empty).
+pub const QUERY_CLIENT_NOTICE: u64 = 30u64
+
+/// Additive `marrow_query` opcode `31`: UTF-8 JSON array of live `PortBus` endpoints.
+pub const QUERY_PORT_BUS_JSON: u64 = 31u64
+
+/// Returns `true` when `key` is a control or immutable launch-flag key that
+/// `apply_config_inner` must always reject (`-3`), regardless of caller.
+@budget(max_heap_allocs: 0)
+pub fn rt_is_ctl_or_dev_blocked_key(key: str) -> bool {
+    key == "marrow.ctl"
+        || key.starts_with(CTL_KEY_PREFIX)
+        || key == "marrow.dev"
+        || key.starts_with("marrow.dev.")
+        || key.starts_with("marrow.dev_")
+        || key == "marrow.session_local_singleplayer"
+        || key == "marrow.registry"
+        || key == "marrow.cli"
+        || key == "marrow.allow-source-mods"
+}
+
+/// Returns `true` when `key` is restricted to the native host and must be rejected
+/// from `POST /config`, unscoped `Save.cfg_set`, and remote server config overlays.
+@budget(max_heap_allocs: 0)
+pub fn rt_is_host_only_cfg_key(key: str) -> bool {
+    rt_is_ctl_or_dev_blocked_key(key)
+        || key == "game_dir"
+        || key == "world_dir"
+        || key == "clot_path"
+        || key.starts_with("clot_path.")
+        || key.starts_with("clot_path_")
+}
+
+/// Returns `true` when the raw ABI key slice starts with `"marrow.ctl."`.
+priv fn rt_is_ctl_key_ptr(key_ptr: u64, key_len: u64) -> bool needs { sys.SysC } {
+    if key_ptr == 0u64 || key_len < CTL_KEY_PREFIX_LEN || key_len > MAX_ABI_STR_BYTES {
+        return false
+    }
+    let pfx: [u8; 11] = [0u8; 11]
+    sys.SysC.msys_mem_copy(key_ptr, mut pfx)
+    rt_bytes_starts_with(pfx, 0u64, CTL_KEY_PREFIX)
+}
+
+/// Decodes a control payload as strict UTF-8 with no embedded NUL bytes.
+priv fn ctl_decode_utf8(payload: [u8]) -> Option<str> {
+    if !std.bytes.is_valid_utf8(payload) {
+        return .None
+    }
+    let s: str = bytes_to_str(payload)
+    if has_nul_byte(s) {
+        return .None
+    }
+    .Some(move s)
+}
+
+/// Parses a strict `"0"` or `"1"` ASCII flag token.
+@budget(max_heap_allocs: 0)
+priv fn ctl_parse_bit01(val: str) -> Option<bool> {
+    if val == "0" {
+        .Some(false)
+    } else if val == "1" {
+        .Some(true)
+    } else {
+        .None
+    }
+}
+
+/// Splits one `key=val` segment on its first `=`, returning `.None` if absent or empty key.
+priv fn ctl_split_kv(part: str) -> Option<(str, str)> {
+    let raw: [u8] = part
+    let i: u64 = 0u64
+    while i < raw.len() {
+        if raw[i] == '=' {
+            if i == 0u64 {
+                return .None
+            }
+            return .Some((part[0u64..i].clone(), part[(i + 1u64)..raw.len()].clone()))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Handles `marrow.ctl.dev_flags` (`"dev=0|1;auto_confirm=0|1"`).
+/// Accepted once before or at `marrow_init`; locked and rejected with `-3` afterward.
+priv fn ctl_handle_dev_flags(mut core: RuntimeCore, payload: [u8]) -> i32 {
+    if core.dev_flags_locked {
+        return CTL_ERR_DENIED
+    }
+    let .Some(text) = ctl_decode_utf8(payload) else {
+        return CTL_ERR_INVALID
+    }
+    let parts: Vec<str> = text.split(";")
+    if parts.len() != 2u64 {
+        return CTL_ERR_INVALID
+    }
+    let saw_dev: bool = false
+    let saw_auto: bool = false
+    let dev_val: bool = false
+    let auto_val: bool = false
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let .Some((k, v)) = ctl_split_kv(parts[i]) else {
+            return CTL_ERR_INVALID
+        }
+        let .Some(bit) = ctl_parse_bit01(v) else {
+            return CTL_ERR_INVALID
+        }
+        if k == "dev" && !saw_dev {
+            saw_dev = true
+            dev_val = bit
+        } else if k == "auto_confirm" && !saw_auto {
+            saw_auto = true
+            auto_val = bit
+        } else {
+            return CTL_ERR_INVALID
+        }
+        i += 1u64
+    }
+    if !saw_dev || !saw_auto {
+        return CTL_ERR_INVALID
+    }
+    core.dev_mode = dev_val
+    core.dev_auto_confirm = auto_val
+    core.dev_flags_locked = true
+    CTL_OK
+}
+
+/// Handles `marrow.ctl.session_state` (`"local_sp=0|1;remote=0|1"`).
+priv fn ctl_handle_session_state(mut core: RuntimeCore, payload: [u8]) -> i32 needs { RtC } {
+    let .Some(text) = ctl_decode_utf8(payload) else {
+        return CTL_ERR_INVALID
+    }
+    let parts: Vec<str> = text.split(";")
+    if parts.len() != 2u64 {
+        return CTL_ERR_INVALID
+    }
+    let saw_local: bool = false
+    let saw_remote: bool = false
+    let local_sp: bool = false
+    let remote: bool = false
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let .Some((k, v)) = ctl_split_kv(parts[i]) else {
+            return CTL_ERR_INVALID
+        }
+        let .Some(bit) = ctl_parse_bit01(v) else {
+            return CTL_ERR_INVALID
+        }
+        if k == "local_sp" && !saw_local {
+            saw_local = true
+            local_sp = bit
+        } else if k == "remote" && !saw_remote {
+            saw_remote = true
+            remote = bit
+        } else {
+            return CTL_ERR_INVALID
+        }
+        i += 1u64
+    }
+    if !saw_local || !saw_remote || (local_sp && remote) {
+        return CTL_ERR_INVALID
+    }
+    core.local_singleplayer = local_sp
+    let bh: u64 = bridge_handle()
+    if bh != 0u64 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        b_sl[0u64].mod_cfg.remote_session = remote
+        rt_box_put<HostBridge>(bh, move b_bx)
+    }
+    CTL_OK
+}
+
+/// Handles `marrow.ctl.fuzz_fault` (`"clear"` or `"mask=<u8>;skip=<u16>;count=<u16>"`).
+/// Strictly gated on `wire.HOST_FLAG_HEADLESS`; returns `-3` otherwise.
+priv fn ctl_handle_fuzz_fault(core: RuntimeCore, payload: [u8]) -> i32 needs { RtC } {
+    let is_headless: bool = if core.initialized {
+        (core.host_flags & wire.HOST_FLAG_HEADLESS) != 0u32
+    } else {
+        (core.config_flags & wire.HOST_FLAG_HEADLESS) != 0u32
+    }
+    if !is_headless {
+        return CTL_ERR_DENIED
+    }
+    let .Some(text) = ctl_decode_utf8(payload) else {
+        return CTL_ERR_INVALID
+    }
+    let mask_u8: u8 = 0u8
+    let skip_u16: u16 = 0u16
+    let count_u16: u16 = 0u16
+    if text != "clear" {
+        let parts: Vec<str> = text.split(";")
+        if parts.len() != 3u64 {
+            return CTL_ERR_INVALID
+        }
+        let saw_mask: bool = false
+        let saw_skip: bool = false
+        let saw_count: bool = false
+        let i: u64 = 0u64
+        while i < parts.len() {
+            let .Some((k, v)) = ctl_split_kv(parts[i]) else {
+                return CTL_ERR_INVALID
+            }
+            let .Some(num) = parse_u32_strict(v) else {
+                return CTL_ERR_INVALID
+            }
+            if k == "mask" && !saw_mask {
+                if num > FUZZ_FAULT_ALL_MASK.to_u32() {
+                    return CTL_ERR_INVALID
+                }
+                saw_mask = true
+                mask_u8 = num.to_u8()
+            } else if k == "skip" && !saw_skip {
+                if num > 0xFFFFu32 {
+                    return CTL_ERR_INVALID
+                }
+                saw_skip = true
+                skip_u16 = num.to_u16()
+            } else if k == "count" && !saw_count {
+                if num > 0xFFFFu32 {
+                    return CTL_ERR_INVALID
+                }
+                saw_count = true
+                count_u16 = num.to_u16()
+            } else {
+                return CTL_ERR_INVALID
+            }
+            i += 1u64
+        }
+        if !saw_mask || !saw_skip || !saw_count {
+            return CTL_ERR_INVALID
+        }
+    }
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 {
+        return CTL_ERR_INVALID
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    b_sl[0u64].fuzz_fault_mask = mask_u8
+    b_sl[0u64].fuzz_fault_skip = skip_u16
+    b_sl[0u64].fuzz_fault_count = count_u16
+    rt_box_put<HostBridge>(bh, move b_bx)
+    CTL_OK
+}
+
+/// Handles `marrow.ctl.ui.open_builtin` (`"0xFF01"`, `"0xFF02"`, or `"close"`).
+priv fn ctl_handle_open_builtin(mut core: RuntimeCore, payload: [u8]) -> i32 needs { sys.SysC, RtC } {
+    let .Some(raw_text) = ctl_decode_utf8(payload) else {
+        return CTL_ERR_INVALID
+    }
+    let text: str = raw_text.trim()
+    if text == "close" {
+        return if rt_builtin_ui_request_close(mut core) { CTL_OK } else { CTL_ERR_INVALID }
+    }
+    let screen_id: u16 = if text == "0xFF01" || text == "0xff01" {
+        SCREEN_WORKBENCH
+    } else if text == "0xFF02" || text == "0xff02" {
+        SCREEN_TIMELINE
+    } else {
+        return CTL_ERR_INVALID
+    }
+    if (core.host_flags & wire.HOST_FLAG_SERVER) != 0u32 {
+        return CTL_ERR_DENIED
+    }
+    rt_builtin_ui_request_open(mut core, screen_id)
+    CTL_OK
+}
+
+/// Shared body for `c_set_config`: routes `marrow.ctl.*` keys to the binary-safe
+/// control dispatcher and all other keys to `rt_set_config`.
+priv fn rt_set_config_or_ctl(
+    flags: u64,
+    key_ptr: u64,
+    key_len: u64,
+    val_ptr: u64,
+    val_len: u64,
+) -> i32 needs { sys.SysC, RtC, std.sys.Fs, std.sys.Clock } {
+    if rt_is_ctl_key_ptr(key_ptr, key_len) {
+        rt_dispatch_ctl_abi(key_ptr, key_len, val_ptr, val_len)
+    } else {
+        rt_set_config(flags, key_ptr, key_len, val_ptr, val_len)
+    }
+}
+
+/// Entrypoint called by `c_set_config` for raw `marrow.ctl.*` keys before `rt_set_config`.
+///
+/// Accepts arbitrary binary payloads up to `MAX_ABI_STR_BYTES` (including embedded NUL bytes
+/// and non-UTF-8 wire frames). Never mutates `b.config`, `b.mod_cfg.host_overrides`, or
+/// `core.config_flags`, and never fires an automatic per-key `HOOK_CONFIG_RELOAD`.
+priv fn rt_dispatch_ctl_abi(
+    key_ptr: u64,
+    key_len: u64,
+    val_ptr: u64,
+    val_len: u64,
+) -> i32 needs { sys.SysC, RtC, std.sys.Fs, std.sys.Clock } {
+    if RtC.mrt_try_enter() == 0i32 {
+        return RT_ERR_REENTRANT
+    }
+    defer RtC.mrt_leave()
+    ensure_slots()
+    if key_ptr == 0u64
+        || key_len < CTL_KEY_PREFIX_LEN
+        || key_len > CTL_MAX_KEY_BYTES
+        || (val_ptr == 0u64 && val_len > 0u64)
+        || val_len > MAX_ABI_STR_BYTES
+    {
+        return CTL_ERR_BAD_ARG
+    }
+    let key_vec: Vec<u8> = read_abi_bytes(key_ptr, key_len)
+    if !std.bytes.is_valid_utf8(key_vec.view_of()) {
+        return CTL_ERR_BAD_ARG
+    }
+    let key: str = bytes_to_str(key_vec.view_of())
+    if !key.starts_with(CTL_KEY_PREFIX) || has_nul_byte(key) {
+        return CTL_ERR_BAD_ARG
+    }
+    let val_vec: Vec<u8> = if val_len == 0u64 {
+        Vec.new<u8>()
+    } else {
+        read_abi_bytes_capped(val_ptr, val_len, MAX_ABI_STR_BYTES)
+    }
+    let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+    let core_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+    defer rt_box_put<RuntimeCore>(ch, move core_bx)
+    let core_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut core_bx)
+    rt_dispatch_ctl(mut core_sl[0u64], key, val_vec.view_of())
+}
+
+/// Dispatches a validated `marrow.ctl.*` key and raw binary payload with `SLOT_CORE` held.
+priv fn rt_dispatch_ctl(
+    mut core: RuntimeCore,
+    key: str,
+    payload: [u8],
+) -> i32 needs { sys.SysC, RtC, std.sys.Fs, std.sys.Clock } {
+    if key == "marrow.ctl.dev_flags" {
+        return ctl_handle_dev_flags(mut core, payload)
+    }
+    if key == "marrow.ctl.session_state" {
+        return ctl_handle_session_state(mut core, payload)
+    }
+    if key == "marrow.ctl.fuzz_fault" {
+        return ctl_handle_fuzz_fault(core, payload)
+    }
+    if key == "marrow.ctl.ui.open_builtin" {
+        return ctl_handle_open_builtin(mut core, payload)
+    }
+
+    // =========================================================================
+    // [SECTION: PACK] - Control keys for pack swap, config overlay, quarantine.
+    // Keep this 5-line divider intact so parallel subsystem merges stay clean.
+    // Keys: marrow.ctl.pack.{swap_*,stage_*,commit_*,abort_*,rollback_*,unload_*},
+    //       marrow.ctl.cfg.*, marrow.ctl.mod.quarantine.
+    // =========================================================================
+    if key == "marrow.ctl.pack.swap_begin"
+        || key == "marrow.ctl.pack.swap_commit"
+        || key == "marrow.ctl.pack.swap_abort"
+        || key == "marrow.ctl.pack.stage_single"
+        || key == "marrow.ctl.pack.commit_single"
+        || key == "marrow.ctl.pack.abort_single"
+        || key == "marrow.ctl.pack.rollback_single"
+        || key == "marrow.ctl.pack.unload_single"
+        || key == "marrow.ctl.cfg.server_apply"
+        || key == "marrow.ctl.cfg.server_clear"
+        || key == "marrow.ctl.cfg.reload_local"
+        || key == "marrow.ctl.mod.quarantine"
+    {
+        return CTL_ERR_UNSUPPORTED
+    }
+
+    // =========================================================================
+    // [SECTION: XRAY] - Control keys for PortBus X-Ray snapshots and sync.
+    // Keep this 5-line divider intact so parallel subsystem merges stay clean.
+    // Keys: marrow.ctl.xray.snap_build, marrow.ctl.xray.remote_apply.
+    // =========================================================================
+    if key == "marrow.ctl.xray.snap_build" || key == "marrow.ctl.xray.remote_apply" {
+        return CTL_ERR_UNSUPPORTED
+    }
+
+    // =========================================================================
+    // [SECTION: SIM] - Control keys for offline catch-up, forecast, snapshots.
+    // Keep this 5-line divider intact so parallel subsystem merges stay clean.
+    // Keys: marrow.ctl.sim.*.
+    // =========================================================================
+    if key == "marrow.ctl.sim.world_time_ms"
+        || key == "marrow.ctl.sim.snapshot"
+        || key == "marrow.ctl.sim.restore"
+        || key == "marrow.ctl.sim.run_forecast"
+        || key == "marrow.ctl.sim.start_ff"
+        || key == "marrow.ctl.sim.step_ff"
+        || key == "marrow.ctl.sim.cancel_ff"
+        || key == "marrow.ctl.sim.flush_step"
+        || key == "marrow.ctl.sim.skip_catchup"
+    {
+        return CTL_ERR_UNSUPPORTED
+    }
+
+    // =========================================================================
+    // [SECTION: MOD] - Control keys for client /mod commands and agent results.
+    // Keep this 5-line divider intact so parallel subsystem merges stay clean.
+    // Keys: marrow.ctl.mod.cmd, marrow.ctl.pack.agent_result.
+    // =========================================================================
+    if key == "marrow.ctl.mod.cmd" || key == "marrow.ctl.pack.agent_result" {
+        return CTL_ERR_UNSUPPORTED
+    }
+
+    // =========================================================================
+    // [SECTION: WORKBENCH] - Control keys reserved for the Mod Workbench UI.
+    // Keep this 5-line divider intact so parallel subsystem merges stay clean.
+    // Keys: none assigned yet (fail closed below).
+    // =========================================================================
+
+    CTL_ERR_UNSUPPORTED
+}
+
+/// Answers additive `marrow_query` opcodes `22..31` with `SLOT_CORE` held.
+///
+/// Follows the two-step `(NULL, 0)` sizing probe: callers must never mutate or
+/// pop queued state when `out_ptr == 0 || out_len < need`.
+priv fn rt_query_ext(
+    mut _core: RuntimeCore,
+    kind: u64,
+    arg: u64,
+    _out_ptr: u64,
+    _out_len: u64,
+) -> i64 needs { sys.SysC, RtC } {
+    // =========================================================================
+    // [SECTION: PACK] - Queries 22..24 (cdylib budget, swap status, slot MCNT).
+    // Keep this 5-line divider intact so parallel subsystem merges stay clean.
+    // Returns QUERY_STATUS_UNAVAILABLE until the pack-swap provider is wired.
+    // =========================================================================
+    if kind == QUERY_CDYLIB_BUDGET || kind == QUERY_PACK_SWAP_STATUS_JSON {
+        return QUERY_STATUS_UNAVAILABLE
+    }
+    if kind == QUERY_CLOT_SLOT_MCNT {
+        if arg >= MAX_MMAP_SLOTS.to_u64() {
+            return -1i64
+        }
+        return QUERY_STATUS_UNAVAILABLE
+    }
+
+    // =========================================================================
+    // [SECTION: XRAY] - Queries 25, 26, 31 (X-Ray JSON, MXR1 snap, PortBus).
+    // Keep this 5-line divider intact so parallel subsystem merges stay clean.
+    // QUERY_XRAY_SNAP returns 0 when no snapshot has been built.
+    // =========================================================================
+    if kind == QUERY_XRAY_JSON || kind == QUERY_PORT_BUS_JSON {
+        return QUERY_STATUS_UNAVAILABLE
+    }
+    if kind == QUERY_XRAY_SNAP {
+        return 0i64
+    }
+
+    // =========================================================================
+    // [SECTION: SIM] - Queries 27..28 (timeline JSON, queued timeline action).
+    // Keep this 5-line divider intact so parallel subsystem merges stay clean.
+    // QUERY_TIMELINE_ACTION returns 0 when the UI action queue is empty.
+    // =========================================================================
+    if kind == QUERY_TIMELINE_JSON {
+        return QUERY_STATUS_UNAVAILABLE
+    }
+    if kind == QUERY_TIMELINE_ACTION {
+        return 0i64
+    }
+
+    // =========================================================================
+    // [SECTION: MOD] - Queries 29..30 (parked pack load, client chat notices).
+    // Keep this 5-line divider intact so parallel subsystem merges stay clean.
+    // Both claim queues return 0 when empty.
+    // =========================================================================
+    if kind == QUERY_AGENT_PACK_LOAD || kind == QUERY_CLIENT_NOTICE {
+        return 0i64
+    }
+
+    // =========================================================================
+    // [SECTION: WORKBENCH] - Reserved query block for the Mod Workbench UI.
+    // Keep this 5-line divider intact so parallel subsystem merges stay clean.
+    // Opcodes: none assigned yet (returns -1 below).
+    // =========================================================================
+
+    -1i64
+}
+
+/// Validates and applies public runtime feature config keys from `apply_config_inner`.
+///
+/// Returns `.None` when `key` is not a managed feature config key, or `.Some(rc)`
+/// when handled (`rc != 0` aborts `apply_config_inner` before storing into `b.config`).
+priv fn rt_apply_feature_cfg(
+    mut _core: RuntimeCore,
+    key: str,
+    _val: str,
+) -> Option<i32> needs { sys.SysC, RtC } {
+    // =========================================================================
+    // [SECTION: PACK] - Public feature config keys for pack swap and overlays.
+    // Keep this 5-line divider intact so parallel subsystem merges stay clean.
+    // Keys: none assigned yet.
+    // =========================================================================
+
+    // =========================================================================
+    // [SECTION: XRAY] - Public feature config keys for PortBus X-Ray.
+    // Keep this 5-line divider intact so parallel subsystem merges stay clean.
+    // Keys: marrow.xray, marrow.xray.{radius,key,allow_all}.
+    // =========================================================================
+    if key == "marrow.xray"
+        || key == "marrow.xray.radius"
+        || key == "marrow.xray.key"
+        || key == "marrow.xray.allow_all"
+    {
+        return .Some(CTL_ERR_UNSUPPORTED)
+    }
+
+    // =========================================================================
+    // [SECTION: SIM] - Public feature config keys for offline catch-up.
+    // Keep this 5-line divider intact so parallel subsystem merges stay clean.
+    // Keys: marrow.catchup.mode.
+    // =========================================================================
+    if key == "marrow.catchup.mode" {
+        return .Some(CTL_ERR_UNSUPPORTED)
+    }
+
+    // =========================================================================
+    // [SECTION: MOD] - Public feature config keys for /mod and agent routing.
+    // Keep this 5-line divider intact so parallel subsystem merges stay clean.
+    // Keys: none assigned yet.
+    // =========================================================================
+
+    // =========================================================================
+    // [SECTION: WORKBENCH] - Public feature config keys for the Mod Workbench.
+    // Keep this 5-line divider intact so parallel subsystem merges stay clean.
+    // Keys: none assigned yet.
+    // =========================================================================
+
+    .None
+}
+
+/// Extension hook called from `poll_control_inner` when the loopback agent is active.
+/// Fills parked subsystem HTTP responses and advances non-blocking agent queues.
+priv fn rt_poll_ext(
+    mut _core: RuntimeCore,
+    _frame_addr: u64,
+) needs { sys.SysC, RtC, std.sys.Clock, std.sys.Fs } {
+    // =========================================================================
+    // [SECTION: PACK] - Agent poll hook for pack swap and config overlays.
+    // Keep this 5-line divider intact so parallel subsystem merges stay clean.
+    // Must stay zero-alloc when no request is parked.
+    // =========================================================================
+
+    // =========================================================================
+    // [SECTION: XRAY] - Agent poll hook for parked GET /xray responses.
+    // Keep this 5-line divider intact so parallel subsystem merges stay clean.
+    // Must stay zero-alloc when no request is parked.
+    // =========================================================================
+
+    // =========================================================================
+    // [SECTION: SIM] - Agent poll hook for parked GET /timeline responses.
+    // Keep this 5-line divider intact so parallel subsystem merges stay clean.
+    // Must stay zero-alloc when no request is parked.
+    // =========================================================================
+
+    // =========================================================================
+    // [SECTION: MOD] - Agent poll hook for /mod/jobs and /pack/{load,rollback,unload}.
+    // Keep this 5-line divider intact so parallel subsystem merges stay clean.
+    // Must stay zero-alloc when no request is parked.
+    // =========================================================================
+
+    // =========================================================================
+    // [SECTION: WORKBENCH] - Agent poll hook for Mod Workbench UI state.
+    // Keep this 5-line divider intact so parallel subsystem merges stay clean.
+    // Must stay zero-alloc when no request is parked.
+    // =========================================================================
+}
+
+/// Resets lazily allocated extension `std.Box` slots (`8..12`) during `rt_shutdown`.
+/// Each subsystem owns dropping its own typed handle via `rt_slot_try_drop` / `rt_box_take`.
+priv fn rt_shutdown_ext_slots() needs { RtC } {
+    // =========================================================================
+    // [SECTION: PACK] - Shutdown reset for SLOT_PACK_SWAP (10).
+    // Keep this 5-line divider intact so parallel subsystem merges stay clean.
+    // Drop and zero SLOT_PACK_SWAP when allocated.
+    // =========================================================================
+
+    // =========================================================================
+    // [SECTION: XRAY] - Shutdown reset for SLOT_PORT_TELEM (8).
+    // Keep this 5-line divider intact so parallel subsystem merges stay clean.
+    // Drop and zero SLOT_PORT_TELEM when allocated.
+    // =========================================================================
+
+    // =========================================================================
+    // [SECTION: SIM] - Shutdown reset for SLOT_TIMELINE (9), SLOT_SIM_SINK (12).
+    // Keep this 5-line divider intact so parallel subsystem merges stay clean.
+    // Drop and zero SLOT_TIMELINE and SLOT_SIM_SINK when allocated.
+    // =========================================================================
+
+    // =========================================================================
+    // [SECTION: MOD] - Shutdown reset for /mod command and notice state.
+    // Keep this 5-line divider intact so parallel subsystem merges stay clean.
+    // Clear any transient command state when allocated.
+    // =========================================================================
+
+    // =========================================================================
+    // [SECTION: WORKBENCH] - Shutdown reset for SLOT_WORKBENCH (11).
+    // Keep this 5-line divider intact so parallel subsystem merges stay clean.
+    // Drop and zero SLOT_WORKBENCH when allocated.
+    // =========================================================================
+}

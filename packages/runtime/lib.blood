@@ -87,6 +87,7 @@ pub const QUERY_LIGHTS: u64 = 20u64
 /// Additive `marrow_query` kind (`HostCoreRuntime.QUERY_AGENT_ASSET_RELOAD`) returning and claiming
 /// the next queued `POST /assets/reload` request, or `0` when none is ready.
 pub const QUERY_AGENT_ASSET_RELOAD: u64 = 21u64
+// Additive QUERY_* opcodes 22..31 are exported from ctl_router.blood (same namespace runtime).
 
 priv fn clamp_viewport_dim(px: i32, scale: f32) -> i32 {
     let base: i32 = if px > 0i32 { px } else { 1i32 }
@@ -1759,6 +1760,7 @@ priv fn rt_load_clot_bmod_slot_with_dyn(
     clot_slot: u32,
     cache_dir: str,
     frame_addr: u64,
+    allowed_svc_mask: u64,
 ) -> i32 needs { sys.SysC, std.sys.Fs, RtC, LoaderDyn } {
     let next_slot: u32 = find_free_clot_bmod_base_slot(core, clot_slot)
     let (pre_label, is_fused): (str, bool) = compute_clot_dispatch_label(core, clot_slot, next_slot)
@@ -1769,7 +1771,7 @@ priv fn rt_load_clot_bmod_slot_with_dyn(
         clot_slot,
         cache_dir,
         frame_addr,
-        abi_vtable.SVC_ALL_MASK,
+        allowed_svc_mask,
         core.host_svc_caps_mask,
         core.mc_version,
     )
@@ -1809,14 +1811,14 @@ priv fn try_load_clot_bmod_post_init_with_dyn(
     mut core: RuntimeCore,
     slot: u32,
 ) needs { sys.SysC, std.sys.Fs, RtC, LoaderDyn } {
-    if !core.initialized || core.game_dir.len() == 0u64 {
+    if !core.initialized || core.pack_swap_staging || core.game_dir.len() == 0u64 {
         return
     }
     sync_bridge_for_bmod_init(core)
     let _loaded_cfg: u32 = rt_load_all_mod_configs(core.game_dir)
     let cache_dir: str = path_join(core.game_dir, BMOD_CACHE_LEAF)
     let prev_failed: u64 = core.loader.failed_mod_ids.len()
-    let loaded_slot: i32 = rt_load_clot_bmod_slot_with_dyn(mut core, slot, cache_dir, core.frame_addr)
+    let loaded_slot: i32 = rt_load_clot_bmod_slot_with_dyn(mut core, slot, cache_dir, core.frame_addr, abi_vtable.SVC_ALL_MASK)
     set_active_mod_id("runtime")
     if loaded_slot != LOADER_ERR_NOT_FOUND || core.loader.failed_mod_ids.len() != prev_failed {
         let bh: u64 = bridge_handle()
@@ -2650,7 +2652,10 @@ priv fn rt_reset_live_world_mirror(mut core: RuntimeCore, bh: u64) needs { RtC }
         rt_clear_bridge_terrain_state(mut b_sl17[0u64])
         b_sl17[0u64].sim.gui_screen_open = false
         b_sl17[0u64].sim.gui_screen_id = 0u32
+        b_sl17[0u64].known_item_max_stack.clear()
     }
+    core.builtin_screen = 0u16
+    core.pending_builtin_screen = 0u16
     core.local_player_entity_id = 0u64
     world_mirror.clear_all(mut core.world_mirror)
     let _ws_ok: bool = world_mirror.sync_frame_scalars(mut core.world_mirror, core.frame.bytes)
@@ -2692,6 +2697,7 @@ priv fn rt_sync_bridge_pose_and_screen(core: RuntimeCore, is_client_hook: bool) 
     defer rt_box_put<HostBridge>(bh, move b_bx18)
     let b_sl18: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx18)
     b_sl18[0u64].frame_index = wire.get_u64_le(core.frame.bytes, wire.HF_FRAME_INDEX)
+    b_sl18[0u64].server_tick = wire.get_u64_le(core.frame.bytes, wire.HF_SERVER_TICK)
     let pt_raw: f32 = wire.get_f32_le(core.frame.bytes, wire.HF_PARTIAL_TICK)
     b_sl18[0u64].partial_tick = if std.f32.is_finite(pt_raw) { pt_raw } else { 0.0f32 }
     rt_sync_bridge_screen_from_frame(mut b_sl18[0u64], wire.get_u32_le(core.frame.bytes, wire.HF_MC_SCREEN_OPEN), is_client_hook && (core.host_flags & wire.HOST_FLAG_SERVER) == 0u32)
@@ -2735,6 +2741,7 @@ priv fn rt_refresh_inv_on_delta(mut core: RuntimeCore) needs { sys.SysC, RtC } {
         rt_inv_sync_into_bridge(core.frame.bytes, mut b_sl19[0u64].inv, mut core.world_mirror.players)
     }
     if updated {
+        rt_record_known_max_stacks_from_inv(mut b_sl19[0u64])
         core.inv = rt_inv_state_clone(b_sl19[0u64].inv)
     }
 }
@@ -3707,6 +3714,7 @@ priv fn sync_bridge_from_core(
         b_sl21[0u64].sim.seed = core.world_seed
     }
     b_sl21[0u64].frame_index = wire.get_u64_le(core.frame.bytes, wire.HF_FRAME_INDEX)
+    b_sl21[0u64].server_tick = wire.get_u64_le(core.frame.bytes, wire.HF_SERVER_TICK)
     let dt: f32 = wire.get_f32_le(core.frame.bytes, wire.HF_DT_SEC)
     b_sl21[0u64].dt_sec = if dt > 0.0f32 && std.f32.is_finite(dt) { dt } else { 1.0f32 / 60.0f32 }
     let pt_raw: f32 = wire.get_f32_le(core.frame.bytes, wire.HF_PARTIAL_TICK)
@@ -3777,10 +3785,12 @@ priv fn sync_bridge_from_core(
     b_sl21[0u64].has_view_angles = core.has_view_angles
     b_sl21[0u64].key_mods = core.key_mods
     b_sl21[0u64].typed_chars.clear()
-    let ci: u64 = 0u64
-    while ci < core.typed_chars.len() {
-        b_sl21[0u64].typed_chars.push(core.typed_chars[ci])
-        ci += 1u64
+    if core.builtin_screen == 0u16 {
+        let ci: u64 = 0u64
+        while ci < core.typed_chars.len() {
+            b_sl21[0u64].typed_chars.push(core.typed_chars[ci])
+            ci += 1u64
+        }
     }
     b_sl21[0u64].gl_ready = core.gl_ready
     b_sl21[0u64].cmd_ring_addr = wire.get_u64_le(core.frame.bytes, wire.HF_CMD_RING_ADDR)
@@ -3794,7 +3804,10 @@ priv fn sync_bridge_from_core(
     b_sl21[0u64].clot_gens = core.clot_gens
     b_sl21[0u64].fov_dirty = false
     b_sl21[0u64].cam_dirty = false
-    let _inv_updated: bool = rt_sync_live_world_from_cached_frame(mut core, mut b_sl21[0u64], frame_addr)
+    let inv_updated: bool = rt_sync_live_world_from_cached_frame(mut core, mut b_sl21[0u64], frame_addr)
+    if inv_updated {
+        rt_record_known_max_stacks_from_inv(mut b_sl21[0u64])
+    }
 }
 
 priv fn commit_bridge_live_world(mut core: RuntimeCore) needs { RtC } {
@@ -4359,6 +4372,7 @@ priv fn rt_shader_drawer_open(core: RuntimeCore) -> bool needs { RtC } {
 
 priv fn rt_has_open_marrow_panel(core: RuntimeCore) -> bool needs { RtC } {
     rt_shader_drawer_open(core)
+        || core.builtin_screen != 0u16
         || rt_bridge_marrow_screen_open()
 }
 
@@ -4392,9 +4406,10 @@ priv fn rt_push_block_update_event(mut srv: agent.AgentServer, placed: bool, ev_
 
 priv fn marrow_screen_consuming_keys(core: RuntimeCore, out_flags: u32) -> bool needs { RtC } {
     rt_shader_drawer_open(core)
+        || core.builtin_screen != 0u16
         || rt_bridge_marrow_screen_open()
         || (out_flags & (wire.OUT_UNGRAB_CURSOR | wire.OUT_CANCEL_EVENT)) != 0u32
-        || rt_has_live_focused_input()
+        || rt_has_live_focused_input_for(core)
 }
 
 // A reload runs between hooks, when the world and the save store are not with the bridge. Without
@@ -4689,7 +4704,7 @@ priv fn rt_finish_escape_press(
         return 0u32
     }
     let cancel_bit: u32 = if emit_cancel { wire.OUT_CANCEL_EVENT } else { 0u32 }
-    if rt_has_live_focused_input() {
+    if rt_has_live_focused_input_for(core) {
         rt_clear_ui_focus()
         core.hud_focus_slot = NO_ACTIVE_MOD_SLOT
         rt_release_focused_captured_keys(mut core)
@@ -4698,7 +4713,8 @@ priv fn rt_finish_escape_press(
         return cancel_bit
     }
     rt_clear_stale_ui_focus(mut core)
-    if !marrow_screen_before {
+    let had_builtin: bool = core.builtin_screen != 0u16
+    if !marrow_screen_before && !had_builtin {
         return 0u32
     }
     let extra_flags: u32 = 0u32
@@ -4713,6 +4729,9 @@ priv fn rt_finish_escape_press(
             b_sl34[0u64].out_flags = 0u32
             rt_box_put<HostBridge>(bh, move b_bx34)
         }
+    } else if had_builtin {
+        closed = true
+        extra_flags = wire.OUT_GRAB_CURSOR
     }
     if closed {
         // The host drains CMD_OPEN_SCREEN(0) after dispatch returns, so clear RT_MC_SCREEN_MARROW
@@ -4724,9 +4743,13 @@ priv fn rt_finish_escape_press(
     rt_clear_consumed_escape_keys(mut core)
     rt_gl_aux_clear_agent_key(marrow.KEY_ESCAPE)
     if closed || !rt_bridge_marrow_screen_open() {
+        if had_builtin {
+            core.builtin_screen = 0u16
+            core.pending_builtin_screen = 0u16
+        }
         rt_sync_agent_state_telemetry(mut core)
     }
-    if closed && core.loader.active_hooks_mask == 0u64 && !core.agent.ready {
+    if closed && (had_builtin || (core.loader.active_hooks_mask == 0u64 && !core.agent.ready)) {
         rt_refresh_active_hooks_mask(mut core, core.frame_addr)
     }
     extra_flags | cancel_bit
@@ -5077,6 +5100,11 @@ priv fn drain_agent_actions(
     while cfg_i < configs.len() {
         let ck: str = configs[cfg_i].key.clone()
         let cv: str = configs[cfg_i].value.clone()
+        if rt_is_host_only_cfg_key(ck) {
+            agent.record_log(mut core.agent, 2u8, "runtime", "CONFIG_KEY_DENIED: rejected host-only key '${ck}' from POST /config", "")
+            cfg_i += 1u64
+            continue
+        }
         let want_reload: bool = core.initialized
             && ck != CFG_SHADER_MSFU_HEX
             && ck != CFG_SHADER_MSFU_REGION
@@ -5982,9 +6010,17 @@ priv fn dispatch_dynamic_mods_mode(
             rt_leave_dynamic_mod_context_cached_ex(mut core, ai, slot_u, swapped, hook_bit, clip_scope, trapped, is_hud_2d, pop_before, nodes_before)
             let dur: u64 = elapsed_us(t0, t1)
             let dur_u32: u32 = if dur > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { dur.to_u32() }
-            core.loader.slots[li].last_us = dur_u32
-            if li < MAX_MOD_SLOTS.to_u64() {
-                core.agent.mod_last_us[li] = dur_u32
+            let is_srv_tick: bool = hook_bit == wire.HOOK_SERVER_TICK
+            if is_srv_tick {
+                diag.FrameProfiler.record_slot(mut core.agent.profiler, slot_u, dur_u32)
+            }
+            let has_srv_tick_hook: bool = (core.loader.slots[li].hooks_mask & wire.HOOK_SERVER_TICK) != 0u64
+                && (core.host_svc_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) != 0u64
+            if is_srv_tick || !has_srv_tick_hook {
+                core.loader.slots[li].last_us = dur_u32
+                if li < MAX_MOD_SLOTS.to_u64() {
+                    core.agent.mod_last_us[li] = dur_u32
+                }
             }
             if trapped {
                 let mid: str = resolve_dynamic_mod_label(core, slot_u)
@@ -8381,6 +8417,7 @@ priv fn poll_control_inner(
         let _cfg_flushed: u32 = rt_flush_mod_configs(core.game_dir)
     }
     let _cmds_ok: bool = drain_agent_actions(mut core)
+    rt_poll_ext(mut core, frame_addr)
     let key_suppressed: bool = marrow_screen_consuming_keys(core, 0u32)
     let key_out: u32 = rt_gl_aux_apply_agent_key_mirror(mut core, frame_addr, key_suppressed, false)
     if frame_addr != 0u64 {
@@ -8489,6 +8526,12 @@ priv fn rt_init_with_loader_dyn(frame_addr: u64, gl_loader: u64) -> i32 needs {
     core_sl56[0u64].shader_host_scanned = false
     rt_reset_bsv2_session(mut core_sl56[0u64])
     rt_reset_mod_log_rates(mut core_sl56[0u64])
+    core_sl56[0u64].xray_enabled = false
+    core_sl56[0u64].builtin_screen = 0u16
+    core_sl56[0u64].pending_builtin_screen = 0u16
+    core_sl56[0u64].prev_builtin_screen_open = false
+    core_sl56[0u64].wb_toast_active = false
+    core_sl56[0u64].pack_swap_staging = false
     gpu.BeamRenderer.clear(mut core_sl56[0u64].beams)
     gpu.BeamRenderer.clear(mut core_sl56[0u64].beams_alpha)
     core_sl56[0u64].lights.clear()
@@ -8510,6 +8553,11 @@ priv fn rt_init_with_loader_dyn(frame_addr: u64, gl_loader: u64) -> i32 needs {
         b_init_sl57[0u64].marrow_screen_open = false
         b_init_sl57[0u64].marrow_screen_host_acked = false
         b_init_sl57[0u64].active_screen_id = 0u32
+        if (core_sl56[0u64].host_flags & wire.HOST_FLAG_HEADLESS) == 0u32 {
+            b_init_sl57[0u64].fuzz_fault_mask = 0u8
+            b_init_sl57[0u64].fuzz_fault_skip = 0u16
+            b_init_sl57[0u64].fuzz_fault_count = 0u16
+        }
         rt_box_put<HostBridge>(bh_init, move b_init_bx57)
     }
 
@@ -8583,7 +8631,7 @@ priv fn rt_init_with_loader_dyn(frame_addr: u64, gl_loader: u64) -> i32 needs {
         let ems: u32 = 0u32
         while ems < MAX_MMAP_SLOTS {
             if core_sl56[0u64].clot_addrs[ems.to_u64()] != 0u64 {
-                let _ex: i32 = rt_load_clot_bmod_slot_with_dyn(mut core_sl56[0u64], ems, cache_dir, frame_addr)
+                let _ex: i32 = rt_load_clot_bmod_slot_with_dyn(mut core_sl56[0u64], ems, cache_dir, frame_addr, abi_vtable.SVC_ALL_MASK)
             }
             ems += 1u32
         }
@@ -8788,6 +8836,7 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
         rt_gl_aux_reset_offline()
         ui.reset_sprites(mut ctx_sl60[0u64])
         ui.clear_exclusions(mut ctx_sl60[0u64])
+        ui.reset_double_click(mut ctx_sl60[0u64])
         core_sl59[0u64].hud_prev_screen_open = false
         ui.text_field_set_clipboard(mut ctx_sl60[0u64], "")
         let _drop_clip: Option<str> = ui.text_field_take_clipboard_write(mut ctx_sl60[0u64])
@@ -8863,6 +8912,18 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
     core_sl59[0u64].shader_host.peek_vanilla = false
     core_sl59[0u64].shader_host.v2_host_ready = false
     rt_reset_bsv2_session(mut core_sl59[0u64])
+    rt_shutdown_ext_slots()
+    core_sl59[0u64].pack_epoch = 0u64
+    core_sl59[0u64].builtin_screen = 0u16
+    core_sl59[0u64].pending_builtin_screen = 0u16
+    core_sl59[0u64].xray_enabled = false
+    core_sl59[0u64].prev_builtin_screen_open = false
+    core_sl59[0u64].wb_toast_active = false
+    core_sl59[0u64].dev_mode = false
+    core_sl59[0u64].dev_auto_confirm = false
+    core_sl59[0u64].dev_flags_locked = false
+    core_sl59[0u64].local_singleplayer = false
+    core_sl59[0u64].pack_swap_staging = false
     if core_sl59[0u64].frame_addr != 0u64 {
         if clear_shader_frame {
             raw_write_u32(core_sl59[0u64].frame_addr + wire.HF_GBUFFER_FBO, 0u32)
@@ -8995,6 +9056,14 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
     b_sl62[0u64].marrow_screen_open = false
     b_sl62[0u64].marrow_screen_host_acked = false
     b_sl62[0u64].active_screen_id = 0u32
+    b_sl62[0u64].server_tick = 0u64
+    b_sl62[0u64].sim_cmd_mode = SIM_CMD_LIVE
+    b_sl62[0u64].port_telem_enabled = false
+    b_sl62[0u64].def_id_append_mode = false
+    b_sl62[0u64].fuzz_fault_mask = 0u8
+    b_sl62[0u64].fuzz_fault_skip = 0u16
+    b_sl62[0u64].fuzz_fault_count = 0u16
+    b_sl62[0u64].known_item_max_stack.clear()
     b_sl62[0u64].mods = default_mod_metas()
     let _cfg_flushed: u32 = flush_mod_configs(core_sl59[0u64].game_dir, mut b_sl62[0u64])
     mod_cfg_reset_session(mut b_sl62[0u64])
@@ -9058,6 +9127,9 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
     if !core.initialized {
         return 0u32
     }
+    if !core.dev_flags_locked && hook_bit != wire.HOOK_INIT {
+        core.dev_flags_locked = true
+    }
     let is_world_stage_hook: bool = hook_bit == wire.HOOK_WORLD_SHADOW
         || hook_bit == wire.HOOK_WORLD_GBUFFER
         || hook_bit == wire.HOOK_WORLD_DEFERRED
@@ -9084,7 +9156,7 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
     let esc_down_before: bool = hook_bit == wire.HOOK_INPUT && bitmap_get(core.keys_down, marrow.KEY_ESCAPE)
     let input_is_typing_event: bool = false
     if hook_bit == wire.HOOK_INPUT || hook_bit == wire.HOOK_CLIENT_TICK || hook_bit == wire.HOOK_FRAME_BEGIN {
-        let live_input_before: bool = rt_has_live_focused_input()
+        let live_input_before: bool = rt_has_live_focused_input_for(core)
         if !live_input_before && rt_has_focused_captured_keys(core) {
             rt_release_focused_captured_keys(mut core)
         }
@@ -9317,7 +9389,7 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
         core.agent_other_key_pending = false
         let had_agent_escape: bool = had_agent_escape_raw
         if had_agent_escape {
-            if rt_has_live_focused_input() {
+            if rt_has_live_focused_input_for(core) {
                 rt_clear_ui_focus()
                 core.hud_focus_slot = NO_ACTIVE_MOD_SLOT
                 rt_release_focused_captured_keys(mut core)
@@ -9332,13 +9404,16 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
         let _world_ok: bool = drain_world_actions(mut core)
         out_flags = out_flags | step_bot_controller(mut core, frame_addr)
         sync_bridge_from_core(mut core, false, false, frame_addr)
+        if core.pending_builtin_screen != 0u16 || core.builtin_screen != 0u16 {
+            out_flags = out_flags | rt_builtin_ui_tick(mut core, frame_addr)
+        }
         let marrow_screen_before: bool = rt_bridge_marrow_screen_open()
         let esc_only_blurred: bool = had_agent_escape_raw
             && !had_agent_escape
             && !had_agent_typing
             && !had_agent_other
         let dispatch_agent_input: bool = had_agent_key_down && !esc_only_blurred
-        if dispatch_agent_input && has_subscribed_dyn_mods_with(core, wire.HOOK_INPUT) {
+        if dispatch_agent_input && core.builtin_screen == 0u16 && has_subscribed_dyn_mods_with(core, wire.HOOK_INPUT) {
             let agent_focused_typing: bool = had_agent_typing
                 && !had_agent_other
                 && !had_agent_escape
@@ -9372,7 +9447,7 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
         let mouse_suppressed: bool = screen_consumed || panel_open_before || rt_has_open_marrow_panel(core)
         out_flags = out_flags | rt_gl_aux_apply_agent_key_mirror(mut core, frame_addr, screen_consumed, true)
         out_flags = out_flags | rt_apply_agent_mouse_mirror(mut core, frame_addr, mouse_suppressed, true)
-        if rt_has_focused_captured_keys(core) && !rt_has_live_focused_input() {
+        if rt_has_focused_captured_keys(core) && !rt_has_live_focused_input_for(core) {
             rt_release_focused_captured_keys(mut core)
         }
         core.keys_tapped_tick = [0u64; 8]
@@ -9448,13 +9523,6 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
         } else {
             rt_sync_bridge_pose_and_screen(core, false)
         }
-        let t_srv_end: u64 = std.sys.Clock.now()
-        let srv_us: u64 = elapsed_us(t_start, t_srv_end)
-        diag.RingStats.record(
-            mut core.agent.profiler.server_tick_us,
-            if srv_us > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { srv_us.to_u32() },
-        )
-        record_trace_span(mut core, t_start, t_srv_end, diag.TRACE_SLOT_HOST, diag.TRACE_KIND_TICK)
     } else if hook_bit == wire.HOOK_WORLD_RENDER_INSTANCED {
         maybe_init_gl(mut core, false)
         sync_bridge_from_core(mut core, false, true, frame_addr)
@@ -9576,7 +9644,8 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
         let hud_screen_closed: bool = core.hud_prev_screen_open && !hud_screen_open
         core.hud_prev_screen_open = hud_screen_open
         let has_hud_dyn: bool = has_subscribed_dyn_mods_with(core, hook_bit)
-        if hud_hidden && !has_hud_dyn {
+        let builtin_open_before: bool = core.builtin_screen != 0u16
+        if hud_hidden && !has_hud_dyn && !builtin_open_before && !core.prev_builtin_screen_open {
             core.hud_popover_slots = [0u64; 4]
             core.hud_focus_slot = NO_ACTIVE_MOD_SLOT
             rt_release_focused_captured_keys(mut core)
@@ -9584,6 +9653,7 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
             let ctx_begin_sl66: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut ctx_begin_bx66)
             ui.begin_frame_logical(mut ctx_begin_sl66[0u64], log_w, log_h, scale_f, lmx, lmy, mdown, mclicked, sy)
             ui.clear_exclusions(mut ctx_begin_sl66[0u64])
+            ui.reset_double_click(mut ctx_begin_sl66[0u64])
             rt_prune_stale_ctx_focus(mut ctx_begin_sl66[0u64], true)
             let wall_time_ns: u64 = wire.get_u64_le(core.frame.bytes, wire.HF_WALL_TIME_NS)
             ui.set_frame_time_ms(mut ctx_begin_sl66[0u64], wall_time_ns / 1_000_000u64)
@@ -9630,25 +9700,31 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
             ui.begin_frame_logical(mut ctx_begin_sl68[0u64], log_w, log_h, scale_f, lmx, lmy, mdown, mclicked, sy)
             if hud_hidden || hud_screen_closed {
                 ui.clear_exclusions(mut ctx_begin_sl68[0u64])
+                ui.reset_double_click(mut ctx_begin_sl68[0u64])
             }
             let wall_time_ns: u64 = wire.get_u64_le(core.frame.bytes, wire.HF_WALL_TIME_NS)
             ui.set_frame_time_ms(mut ctx_begin_sl68[0u64], wall_time_ns / 1_000_000u64)
             ui.set_right_click(mut ctx_begin_sl68[0u64], mrclicked)
             ui.set_shift_down(mut ctx_begin_sl68[0u64], shift_down)
             ui.set_input_ext(mut ctx_begin_sl68[0u64], 0.0f32, ctrl_down, alt_down)
-            let tci: u64 = 0u64
-            while tci < core.typed_chars.len() {
-                ui.push_char_input(mut ctx_begin_sl68[0u64], core.typed_chars[tci])
-                tci += 1u64
-            }
-            let tki: u64 = 0u64
-            while tki < core.typed_keys.len() {
-                ui.push_key_input(mut ctx_begin_sl68[0u64], core.typed_keys[tki])
-                tki += 1u64
+            if !builtin_open_before {
+                let tci: u64 = 0u64
+                while tci < core.typed_chars.len() {
+                    ui.push_char_input(mut ctx_begin_sl68[0u64], core.typed_chars[tci])
+                    tci += 1u64
+                }
+                let tki: u64 = 0u64
+                while tki < core.typed_keys.len() {
+                    ui.push_key_input(mut ctx_begin_sl68[0u64], core.typed_keys[tki])
+                    tki += 1u64
+                }
             }
             rt_box_put<ui.UiContext>(uh, move ctx_begin_bx68)
 
             sync_bridge_from_core(mut core, false, true, frame_addr)
+            if core.builtin_screen != 0u16 {
+                rt_builtin_ui_sync_from_bridge(mut core, frame_addr)
+            }
             if vmouse_active {
                 let b_vm_bx69: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
                 let b_vm_sl69: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_vm_bx69)
@@ -9664,11 +9740,17 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
             out_flags = out_flags | flush_bridge_outputs(mut core, frame_addr)
             let ctx_cur_bx70: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh)
             let ctx_cur_sl70: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut ctx_cur_bx70)
+            if core.builtin_screen != 0u16 || core.xray_enabled || core.wb_toast_active {
+                rt_builtin_ui_draw(mut core, mut ctx_cur_sl70[0u64], hud_hidden, log_w.to_f32(), log_h.to_f32(), builtin_open_before)
+            }
             let clip_write: Option<str> = ui.text_field_take_clipboard_write(mut ctx_cur_sl70[0u64])
-            rt_prune_stale_ctx_focus(mut ctx_cur_sl70[0u64], hud_hidden)
-            let wants_text: bool = !hud_hidden && rt_wants_text_input(ctx_cur_sl70[0u64])
+            let keep_ui_visible: bool = !hud_hidden || core.builtin_screen != 0u16
+            rt_prune_stale_ctx_focus(mut ctx_cur_sl70[0u64], !keep_ui_visible)
+            let wants_text: bool = keep_ui_visible && rt_wants_text_input(ctx_cur_sl70[0u64])
+            if wants_text {
+                out_flags = out_flags | wire.OUT_TEXT_INPUT
+            }
             if !hud_hidden {
-                if wants_text { out_flags = out_flags | wire.OUT_TEXT_INPUT }
                 rt_inv_draw_core_carried(mut ctx_cur_sl70[0u64], core)
             } else {
                 ui.clear_exclusions(mut ctx_cur_sl70[0u64])
@@ -9700,13 +9782,16 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
             let _synced_h2: bool = rt_sync_shader_cfg_and_mask(mut core, mut b_tm_sl71[0u64], frame_addr, false)
             let overlay_open: bool = rt_shader_drawer_open(core)
             let released_drawer: bool = !overlay_open && core.shader_prev_drawer_open
-            if overlay_open {
+            let bi_open: bool = core.builtin_screen != 0u16
+            let released_bi: bool = !bi_open && core.prev_builtin_screen_open
+            if overlay_open || bi_open {
                 out_flags = (out_flags & (~wire.OUT_GRAB_CURSOR)) | wire.OUT_UNGRAB_CURSOR
-            } else if released_drawer {
+            } else if released_drawer || released_bi {
                 out_flags = (out_flags & (~wire.OUT_UNGRAB_CURSOR)) | wire.OUT_GRAB_CURSOR
             }
             core.shader_prev_drawer_open = overlay_open
-            if released_drawer {
+            core.prev_builtin_screen_open = bi_open
+            if released_drawer || released_bi {
                 let next_mask: u64 = rt_compute_active_hooks_for_bridge(core, b_tm_sl71[0u64])
                 if next_mask != core.active_hooks_mask {
                     core.active_hooks_mask = next_mask
@@ -9880,6 +9965,10 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
             aux_st.prev_frame_begin_ns = 0u64
             std.hot.box_put<RtRuntimeAuxState>(aux_h, move aux_st)
         }
+        let had_builtin_wl: bool = core.builtin_screen != 0u16
+            || core.pending_builtin_screen != 0u16
+            || core.prev_builtin_screen_open
+        core.prev_builtin_screen_open = false
         rt_clear_bridge_port_bus()
         rt_reset_live_world_mirror(mut core, bh)
         // Leave the chunk ingest ring tail intact here: HOOK_WORLD_LOAD fires when loadLevel
@@ -9895,7 +9984,7 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
             rt_world_meta_clear_local(mut b_wl_sl[0u64])
             rt_bulk_net_reset_world(mut b_wl_sl[0u64])
             let was_open_wl: bool = rt_clear_bs_transient_ui(mut core, mut b_wl_sl[0u64])
-            if was_open_wl || had_prev_drawer {
+            if was_open_wl || had_prev_drawer || had_builtin_wl {
                 let next_mask: u64 = rt_compute_active_hooks_for_bridge(core, b_wl_sl[0u64])
                 if next_mask != core.active_hooks_mask {
                     core.active_hooks_mask = next_mask
@@ -9946,7 +10035,7 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
         }
     } else if hook_bit == wire.HOOK_INPUT {
         if input_escape_pressed {
-            if rt_has_live_focused_input() {
+            if rt_has_live_focused_input_for(core) {
                 rt_sync_bridge_pose_and_screen(core, true)
                 rt_clear_ui_focus()
                 core.hud_focus_slot = NO_ACTIVE_MOD_SLOT
@@ -9961,19 +10050,24 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
         }
         if !dyn_dispatched {
             let drawer_open_before: bool = rt_shader_drawer_open(core)
-            let focused_typing: bool = input_is_typing_event && rt_has_live_focused_input()
+            let focused_typing: bool = input_is_typing_event && rt_has_live_focused_input_for(core)
             sync_bridge_from_core(mut core, false, true, frame_addr)
-            let marrow_screen_before: bool = rt_bridge_marrow_screen_open()
-            out_flags = out_flags | dispatch_dynamic_mods_mode(mut core, frame_addr, hook_bit, focused_typing)
+            if core.builtin_screen != 0u16 {
+                rt_builtin_ui_sync_from_bridge(mut core, frame_addr)
+            }
+            let marrow_screen_before: bool = rt_bridge_marrow_screen_open() || core.builtin_screen != 0u16
+            if core.builtin_screen == 0u16 {
+                out_flags = out_flags | dispatch_dynamic_mods_mode(mut core, frame_addr, hook_bit, focused_typing)
+                out_flags = out_flags | flush_bridge_outputs(mut core, frame_addr)
+            }
             dyn_dispatched = true
-            out_flags = out_flags | flush_bridge_outputs(mut core, frame_addr)
-            if bh != 0u64 {
+            if bh != 0u64 && core.builtin_screen == 0u16 {
                 let b_in_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
                 let b_in_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_in_bx)
                 let _synced_in: bool = rt_sync_shader_cfg_and_mask(mut core, mut b_in_sl[0u64], frame_addr, false)
                 rt_box_put<HostBridge>(bh, move b_in_bx)
             }
-            if rt_has_focused_captured_keys(core) && !rt_has_live_focused_input() {
+            if rt_has_focused_captured_keys(core) && !rt_has_live_focused_input_for(core) {
                 rt_release_focused_captured_keys(mut core)
             }
             if focused_typing {
@@ -10020,6 +10114,15 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
         }
         let _bn_idle: u64 = rt_flush_pending_bulk_net(mut b_log_sl[0u64])
         rt_box_put<HostBridge>(bh, move b_log_bx)
+    }
+    if hook_bit == wire.HOOK_SERVER_TICK {
+        let t_srv_end: u64 = std.sys.Clock.now()
+        let srv_us: u64 = elapsed_us(t_start, t_srv_end)
+        diag.RingStats.record(
+            mut core.agent.profiler.server_tick_us,
+            if srv_us > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { srv_us.to_u32() },
+        )
+        record_trace_span(mut core, t_start, t_srv_end, diag.TRACE_SLOT_HOST, diag.TRACE_KIND_TICK)
     }
 
     if (hook_bit == wire.HOOK_SERVER_TICK || hook_bit == wire.HOOK_CLIENT_TICK)
@@ -10190,7 +10293,7 @@ pub fn rt_mmap_clot(slot: u64, path_ptr: u64, path_len: u64) -> i64 needs {
     defer rt_box_put<RuntimeCore>(ch, move core_bx78)
     let core_sl78: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut core_bx78)
     let sz: i64 = mount_clot_inner(mut core_sl78[0u64], slot.to_u32(), path_vec.view_of())
-    if sz > 0i64 {
+    if sz > 0i64 && !core_sl78[0u64].pack_swap_staging {
         try_load_clot_bmod_post_init(mut core_sl78[0u64], slot.to_u32())
         if core_sl78[0u64].initialized {
             sync_clot_mod_tables_locked(mut core_sl78[0u64])
@@ -10604,6 +10707,8 @@ pub fn rt_query(kind: u64, arg: u64, out_ptr: u64, out_len: u64) -> i64 needs { 
             let written: u64 = agent.take_next_asset_reload_bytes(mut core_sl79[0u64].agent, mut buf.view_of_mut())
             write_query_bytes(buf.view_of()[0u64..written], out_ptr, out_len)
         }
+    } else if kind >= QUERY_CDYLIB_BUDGET && kind <= QUERY_PORT_BUS_JSON {
+        rt_query_ext(mut core_sl79[0u64], kind, arg, out_ptr, out_len)
     } else {
         -1i64
     }
@@ -10886,6 +10991,14 @@ priv fn apply_config_inner(
 ) -> i32 needs { sys.SysC, RtC } {
     if key.len() == 0u64 {
         return -1i32
+    }
+    if rt_is_ctl_or_dev_blocked_key(key) {
+        return CTL_ERR_DENIED
+    }
+    if rt_apply_feature_cfg(mut core, key, val) is .Some(frc) {
+        if frc != 0i32 {
+            return frc
+        }
     }
     if key == "game_dir" {
         if has_ctrl_char(val) || val.len() > MAX_FS_PATH_BYTES {
@@ -11783,7 +11896,9 @@ pub fn c_set_config(
     provide {
         sys.SysC,
         RtC,
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
     } {
-        rt_set_config(flags, key_ptr, key_len, val_ptr, val_len)
+        rt_set_config_or_ctl(flags, key_ptr, key_len, val_ptr, val_len)
     }
 }

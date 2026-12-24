@@ -1,0 +1,1119 @@
+namespace runtime
+
+// Unit and integration tests for the runtime extension spine:
+// - `MRT_SLOT_COUNT` (13) and disjoint extension slots (8..12, preserving slot 2 = SLOT_JOB_POOL)
+// - `ctl_router.blood` (binary-safe `marrow.ctl.*`, `dev_flags`, `session_state`, `fuzz_fault`,
+//   `ui.open_builtin`, `QUERY_*` 22..31, `rt_apply_feature_cfg`, and `POST /config` / `apply_config_inner` blocking)
+// - `builtin_ui.blood` (`0xFF00+` guard, neutral-deepslate `StudioTheme`, zero-tax hook gating,
+//   1-tick deferred open, `Escape` blur-then-close, and `HOOK_INPUT` / `typed_chars` isolation)
+// - `ui.reset_double_click` on screen close, `hud_hidden`, and `rt_shutdown`
+// - `OP_CORE_TICK` returning `HF_SERVER_TICK` on server hooks
+// - `server_tick_us` recorded after `dispatch_dynamic_mods_with` + `FrameProfiler.record_slot`
+// - `rtw_set_player_slot` / `rtw_set_carried` synchronous `max_stack` (1/16/64/99) and offline `META_ID_INVALID`
+// - `fuzz_fault` injection across all 5 hooks (strictly `HOST_FLAG_HEADLESS`-gated)
+// - `pack_swap_staging` in `rt_mmap_clot` and `allowed_svc_mask` on `rt_load_clot_bmod_slot_with_dyn`
+
+priv fn sp_call_c_set_config_bytes(flags: u64, key: str, val: [u8]) -> i32 needs { sys.SysC, RtC, std.sys.Fs, std.sys.Clock } {
+    let kb: [u8] = key
+    let k_addr: u64 = if kb.len() > 0u64 { RtC.mrt_alloc_zero(kb.len()) } else { 0u64 }
+    let v_addr: u64 = if val.len() > 0u64 { RtC.mrt_alloc_zero(val.len()) } else { 0u64 }
+    if k_addr != 0u64 {
+        sys.SysC.msys_mem_write(k_addr, kb)
+    }
+    if v_addr != 0u64 {
+        sys.SysC.msys_mem_write(v_addr, val)
+    }
+    let rc: i32 = rt_set_config_or_ctl(flags, k_addr, kb.len(), v_addr, val.len())
+    if k_addr != 0u64 {
+        RtC.mrt_free(k_addr)
+    }
+    if v_addr != 0u64 {
+        RtC.mrt_free(v_addr)
+    }
+    rc
+}
+
+priv fn sp_call_c_set_config(flags: u64, key: str, val: str) -> i32 needs { sys.SysC, RtC, std.sys.Fs, std.sys.Clock } {
+    let vb: [u8] = val
+    sp_call_c_set_config_bytes(flags, key, vb)
+}
+
+priv fn sp_reset_clean_core_flags() needs { RtC } {
+    ensure_slots()
+    let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+    let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+    let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+    c_sl[0u64].config_flags = 0u32
+    c_sl[0u64].host_flags = 0u32
+    c_sl[0u64].game_dir = ""
+    c_sl[0u64].world_dir = ""
+    c_sl[0u64].dev_mode = false
+    c_sl[0u64].dev_auto_confirm = false
+    c_sl[0u64].dev_flags_locked = false
+    c_sl[0u64].local_singleplayer = false
+    c_sl[0u64].pack_swap_staging = false
+    c_sl[0u64].builtin_screen = 0u16
+    c_sl[0u64].pending_builtin_screen = 0u16
+    c_sl[0u64].prev_builtin_screen_open = false
+    c_sl[0u64].xray_enabled = false
+    c_sl[0u64].wb_toast_active = false
+    rt_box_put<RuntimeCore>(ch, move c_bx)
+    let bh: u64 = bridge_handle()
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    b_sl[0u64].host_flags = 0u32
+    b_sl[0u64].fuzz_fault_mask = 0u8
+    b_sl[0u64].fuzz_fault_skip = 0u16
+    b_sl[0u64].fuzz_fault_count = 0u16
+    let _rm_hh: Option<str> = b_sl[0u64].config.remove(gpu.HUD_HIDDEN_CFG_KEY)
+    rt_box_put<HostBridge>(bh, move b_bx)
+}
+
+@derive(Copy)
+priv struct SpineDynState {
+    pub now_h: u64
+    pub srv_tick_advance_ns: u64
+    pub hud_advance_ns: u64
+    pub input_calls: u32
+    pub srv_tick_calls: u32
+    pub hud_calls: u32
+    pub cfg_reload_calls: u32
+    pub load_calls: u32
+    pub last_typed_len: u64
+    pub last_srv_tick_seen: u64
+    pub last_cli_tick_seen: u64
+}
+
+priv layer SpineMockDyn(sh: u64): LoaderDyn needs { sys.SysC, RtC } {
+    fn load_slot(_slot: u32, _path_bytes: [u8], _shadow_bytes: [u8]) -> i32 {
+        let st: SpineDynState = std.hot.box_take<SpineDynState>(sh)
+        st.load_calls += 1u32
+        std.hot.box_put<SpineDynState>(sh, move st)
+        -1i32
+    }
+    fn call(_slot: u32, op: u64, _a0: u64, a1: u64, mut trap_out: [u8]) -> i64 {
+        if trap_out.len() > 0u64 {
+            trap_out[0u64] = 0u8
+        }
+        if op != wire.BMOD_OP_DISPATCH {
+            return 0i64
+        }
+        let st: SpineDynState = std.hot.box_take<SpineDynState>(sh)
+        let bh: u64 = bridge_handle()
+        if a1 == wire.HOOK_INPUT {
+            st.input_calls += 1u32
+        } else if a1 == wire.HOOK_SERVER_TICK {
+            st.srv_tick_calls += 1u32
+            if bh != 0u64 {
+                st.last_srv_tick_seen = provide { RuntimeHost(bh) } { RtHost.frame() }
+            }
+            if st.now_h != 0u64 && st.srv_tick_advance_ns > 0u64 {
+                let cur: u64 = std.hot.box_take<u64>(st.now_h)
+                std.hot.box_put<u64>(st.now_h, cur + st.srv_tick_advance_ns)
+            }
+        } else if a1 == wire.HOOK_HUD_2D {
+            st.hud_calls += 1u32
+            if bh != 0u64 {
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                st.last_typed_len = b_sl[0u64].typed_chars.len()
+                rt_box_put<HostBridge>(bh, move b_bx)
+            }
+            if st.now_h != 0u64 && st.hud_advance_ns > 0u64 {
+                let cur: u64 = std.hot.box_take<u64>(st.now_h)
+                std.hot.box_put<u64>(st.now_h, cur + st.hud_advance_ns)
+            }
+        } else if a1 == wire.HOOK_CLIENT_TICK {
+            if bh != 0u64 {
+                st.last_cli_tick_seen = provide { RuntimeHost(bh) } { RtHost.frame() }
+            }
+        } else if a1 == wire.HOOK_CONFIG_RELOAD {
+            st.cfg_reload_calls += 1u32
+        }
+        std.hot.box_put<SpineDynState>(sh, move st)
+        0i64
+    }
+    fn retire_slot(_slot: u32) -> str { "" }
+}
+
+priv fn sp_push_key(ce_addr: u64, key: u32, action: i32) needs { sys.SysC } {
+    assert dual_ring_event_push(ce_addr, wire.EventRecord {
+        kind: wire.EV_KEY,
+        mods: 0u16,
+        a: key.to_i32(),
+        b: action,
+        c: 0u32,
+    })
+}
+
+test "spine_slots_disjoint_and_mod_cfg_overlay_reset" {
+    provide { RtC } {
+        // Verify exact slot assignment and no collision with SLOT_JOB_POOL (2).
+        assert SLOT_CORE == 0u32
+        assert SLOT_UI == 1u32
+        assert SLOT_JOB_POOL == 2u32
+        assert SLOT_BRIDGE == 3u32
+        assert SLOT_AGENT_MOUSE_MIRROR == 4u32
+        assert SLOT_RUNTIME_FLAGS == 5u32
+        assert SLOT_GL_AUX == 6u32
+        assert SLOT_WORKER_POOL == 7u32
+        assert SLOT_PORT_TELEM == 8u32
+        assert SLOT_TIMELINE == 9u32
+        assert SLOT_PACK_SWAP == 10u32
+        assert SLOT_WORKBENCH == 11u32
+        assert SLOT_SIM_SINK == 12u32
+
+        let slots: [u32; 5] = [SLOT_PORT_TELEM, SLOT_TIMELINE, SLOT_PACK_SWAP, SLOT_WORKBENCH, SLOT_SIM_SINK]
+        let saved: [u64; 5] = [0u64; 5]
+        let i: u64 = 0u64
+        while i < 5u64 {
+            saved[i] = RtC.mrt_slot_get(slots[i])
+            let sentinel: u64 = 0xA500_0000u64 + i + 1u64
+            RtC.mrt_slot_set(slots[i], sentinel)
+            assert RtC.mrt_slot_get(slots[i]) == sentinel
+            i += 1u64
+        }
+        // Out-of-range slot 13 is ignored and reads back 0.
+        RtC.mrt_slot_set(13u32, 0xDEADu64)
+        assert RtC.mrt_slot_get(13u32) == 0u64
+        let ri: u64 = 0u64
+        while ri < 5u64 {
+            RtC.mrt_slot_set(slots[ri], saved[ri])
+            ri += 1u64
+        }
+
+        // Policy mask excludes ADMIN, INPUT_WRITE, MENU_WRITE, MIC, FILES (= 0x27EF).
+        assert RT_SVC_REMOTE_BASE_MASK == 0x27EFu64
+        assert (RT_SVC_REMOTE_BASE_MASK & abi_vtable.SVC_BIT_WORLD_WRITE) != 0u64
+        assert (RT_SVC_REMOTE_BASE_MASK & abi_vtable.SVC_BIT_ADMIN) == 0u64
+        assert (RT_SVC_REMOTE_BASE_MASK & abi_vtable.SVC_BIT_MIC) == 0u64
+        assert (RT_SVC_REMOTE_BASE_MASK & abi_vtable.SVC_BIT_FILES) == 0u64
+
+        // ModCfgStore remote overlay fields start empty and clear on mod_cfg_reset_session.
+        let b: HostBridge = HostBridge.new()
+        assert b.mod_cfg.server_overlay.len() == 0u64
+        assert b.mod_cfg.server_mod_ids.len() == 0u64
+        assert !b.mod_cfg.remote_session
+        assert b.mod_cfg.remote_cfg_dir.len() == 0u64
+        b.mod_cfg.server_overlay.insert("enderio.rate", "42")
+        let _ins: bool = b.mod_cfg.server_mod_ids.insert("enderio")
+        b.mod_cfg.remote_session = true
+        b.mod_cfg.remote_cfg_dir = "servers/abc/config"
+        mod_cfg_reset_session(mut b)
+        assert b.mod_cfg.server_overlay.len() == 0u64
+        assert b.mod_cfg.server_mod_ids.len() == 0u64
+        assert !b.mod_cfg.remote_session
+        assert b.mod_cfg.remote_cfg_dir.len() == 0u64
+    }
+}
+
+test "spine_ctl_router_binary_safe_blocking_and_queries" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        assert f_addr != 0u64
+        defer RtC.mrt_free(f_addr)
+        rt_shutdown()
+        sp_reset_clean_core_flags()
+        defer {
+            rt_shutdown()
+            sp_reset_clean_core_flags()
+        }
+
+        // Malformed dev_flags returns -2 without locking.
+        assert sp_call_c_set_config(0u64, "marrow.ctl.dev_flags", "dev=2;auto_confirm=0") == CTL_ERR_INVALID
+        assert sp_call_c_set_config(0u64, "marrow.ctl.dev_flags", "dev=1") == CTL_ERR_INVALID
+        assert sp_call_c_set_config(0u64, "marrow.ctl.dev_flags", "dev=1;dev=0") == CTL_ERR_INVALID
+
+        // First valid dev_flags before init succeeds and does NOT OR flags into config_flags.
+        assert sp_call_c_set_config(0xFFu64, "marrow.ctl.dev_flags", "dev=1;auto_confirm=1") == CTL_OK
+        // Second call is locked (-3).
+        assert sp_call_c_set_config(0u64, "marrow.ctl.dev_flags", "dev=0;auto_confirm=0") == CTL_ERR_DENIED
+
+        // Binary payload with invalid UTF-8 and embedded NUL bypasses rt_set_config UTF-8/NUL checks
+        // and reaches the ctl arm (returning CTL_ERR_UNSUPPORTED = -4, NOT -1).
+        let bin_payload: [u8; 6] = [0xFFu8, 0x00u8, 0xFEu8, 0x4Du8, 0x00u8, 0x80u8]
+        assert sp_call_c_set_config_bytes(0x40u64, "marrow.ctl.cfg.server_apply", bin_payload) == CTL_ERR_UNSUPPORTED
+        assert sp_call_c_set_config_bytes(0u64, "marrow.ctl.xray.remote_apply", bin_payload) == CTL_ERR_UNSUPPORTED
+        assert sp_call_c_set_config_bytes(0u64, "marrow.ctl.xray.snap_build", bin_payload) == CTL_ERR_UNSUPPORTED
+        assert sp_call_c_set_config(0u64, "marrow.ctl.pack.swap_begin", "{}") == CTL_ERR_UNSUPPORTED
+        assert sp_call_c_set_config(0u64, "marrow.ctl.pack.agent_result", "{}") == CTL_ERR_UNSUPPORTED
+        assert sp_call_c_set_config(0u64, "marrow.ctl.sim.snapshot", "{}") == CTL_ERR_UNSUPPORTED
+        assert sp_call_c_set_config(0u64, "marrow.ctl.mod.cmd", "list") == CTL_ERR_UNSUPPORTED
+        assert sp_call_c_set_config(0u64, "marrow.ctl.mod.quarantine", "set:foo") == CTL_ERR_UNSUPPORTED
+        assert sp_call_c_set_config(0u64, "marrow.ctl.unknown_op", "") == CTL_ERR_UNSUPPORTED
+
+        // Init non-headless: dev_flags survive rt_init; config_flags stayed 0; fuzz_fault is denied (-3).
+        test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_4_1, 0u32)
+        assert rt_init(f_addr, 0u64) == 0i32
+
+        {
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            assert c_sl[0u64].dev_mode
+            assert c_sl[0u64].dev_auto_confirm
+            assert c_sl[0u64].dev_flags_locked
+            assert c_sl[0u64].config_flags == 0u32
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+        assert sp_call_c_set_config(0u64, "marrow.ctl.fuzz_fault", "mask=1;skip=0;count=1") == CTL_ERR_DENIED
+        assert sp_call_c_set_config(0u64, "marrow.ctl.fuzz_fault", "clear") == CTL_ERR_DENIED
+
+        // session_state updates local_singleplayer and mod_cfg.remote_session; rejects contradictory 1/1.
+        assert sp_call_c_set_config(0u64, "marrow.ctl.session_state", "local_sp=1;remote=1") == CTL_ERR_INVALID
+        assert sp_call_c_set_config(0u64, "marrow.ctl.session_state", "local_sp=1;remote=0") == CTL_OK
+        {
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            assert c_sl[0u64].local_singleplayer
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+            let bh: u64 = bridge_handle()
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            assert !b_sl[0u64].mod_cfg.remote_session
+            // None of the marrow.ctl.* keys leaked into b.config or host_overrides.
+            assert !b_sl[0u64].config.contains("marrow.ctl.dev_flags")
+            assert !b_sl[0u64].config.contains("marrow.ctl.session_state")
+            assert !b_sl[0u64].config.contains("marrow.ctl.cfg.server_apply")
+            assert !b_sl[0u64].mod_cfg.host_overrides.contains("marrow.ctl.dev_flags")
+            assert !b_sl[0u64].mod_cfg.host_overrides.contains("marrow.ctl.session_state")
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+        assert sp_call_c_set_config(0u64, "marrow.ctl.session_state", "local_sp=0;remote=1") == CTL_OK
+        {
+            let bh: u64 = bridge_handle()
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            assert b_sl[0u64].mod_cfg.remote_session
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+
+        // apply_config_inner / rt_set_config block marrow.ctl.* and marrow.dev* with -3.
+        assert test_set_cfg(0u64, "marrow.ctl.session_state", "local_sp=1;remote=0") == CTL_ERR_DENIED
+        assert test_set_cfg(0u64, "marrow.ctl.dev_flags", "dev=1;auto_confirm=1") == CTL_ERR_DENIED
+        assert sp_call_c_set_config(0u64, "marrow.dev", "true") == CTL_ERR_DENIED
+        assert sp_call_c_set_config(0u64, "marrow.dev.auto_confirm", "true") == CTL_ERR_DENIED
+        assert sp_call_c_set_config(0u64, "marrow.session_local_singleplayer", "1") == CTL_ERR_DENIED
+        assert sp_call_c_set_config(0u64, "marrow.registry", "https://example.invalid") == CTL_ERR_DENIED
+        assert sp_call_c_set_config(0u64, "marrow.cli", "bad") == CTL_ERR_DENIED
+        assert sp_call_c_set_config(0u64, "marrow.allow-source-mods", "true") == CTL_ERR_DENIED
+        // Prefix non-collision: marrow.client_* and marrow.registry_ids_* stay unblocked.
+        assert !rt_is_host_only_cfg_key(CFG_CLIENT_COMMAND_REGION)
+        assert !rt_is_host_only_cfg_key(CFG_REGISTRY_IDS_STATIC_REGION)
+
+        // Unwired public feature config keys fail closed without storing into b.config.
+        assert sp_call_c_set_config(0u64, "marrow.xray", "1") == CTL_ERR_UNSUPPORTED
+        assert sp_call_c_set_config(0u64, "marrow.xray.radius", "32") == CTL_ERR_UNSUPPORTED
+        assert sp_call_c_set_config(0u64, "marrow.catchup.mode", "auto") == CTL_ERR_UNSUPPORTED
+
+        // POST /config queue (agent.pending_configs) rejects host-only keys and applies normal keys.
+        {
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            c_sl[0u64].agent.pending_configs.push(agent.ConfigUpdate { key: "marrow.ctl.session_state", value: "local_sp=1;remote=0" })
+            c_sl[0u64].agent.pending_configs.push(agent.ConfigUpdate { key: "marrow.dev", value: "1" })
+            c_sl[0u64].agent.pending_configs.push(agent.ConfigUpdate { key: "marrow.dev.auto_confirm", value: "1" })
+            c_sl[0u64].agent.pending_configs.push(agent.ConfigUpdate { key: "game_dir", value: "evil_dir" })
+            c_sl[0u64].agent.pending_configs.push(agent.ConfigUpdate { key: "world_dir", value: "evil_world" })
+            c_sl[0u64].agent.pending_configs.push(agent.ConfigUpdate { key: "clot_path", value: "evil.clot" })
+            c_sl[0u64].agent.pending_configs.push(agent.ConfigUpdate { key: "clot_path.1", value: "evil1.clot" })
+            c_sl[0u64].agent.pending_configs.push(agent.ConfigUpdate { key: "custom.spine_ok", value: "yes" })
+            let _ok: bool = drain_agent_actions(mut c_sl[0u64])
+            assert !c_sl[0u64].local_singleplayer
+            assert c_sl[0u64].game_dir == ""
+            assert c_sl[0u64].world_dir == ""
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+        {
+            let bh: u64 = bridge_handle()
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            assert b_sl[0u64].config.lookup("custom.spine_ok") == .Some("yes")
+            assert !b_sl[0u64].config.contains("marrow.dev")
+            assert !b_sl[0u64].config.contains("marrow.xray")
+            assert !b_sl[0u64].config.contains("game_dir")
+            assert !b_sl[0u64].config.contains("clot_path.1")
+            // Unscoped Save.cfg_set also rejects host-only keys.
+            rtw_save_cfg_set(mut b_sl[0u64], "", "marrow.dev", "1")
+            rtw_save_cfg_set(mut b_sl[0u64], "", "marrow.ctl.dev_flags", "dev=1;auto_confirm=1")
+            rtw_save_cfg_set(mut b_sl[0u64], "", "game_dir", "evil")
+            assert !b_sl[0u64].config.contains("marrow.dev")
+            assert !b_sl[0u64].config.contains("marrow.ctl.dev_flags")
+            assert !b_sl[0u64].config.contains("game_dir")
+            let _rm: Option<str> = b_sl[0u64].config.remove("custom.spine_ok")
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+
+        // Additive QUERY_* 22..31 fail closed / return 0 for empty queues.
+        assert rt_query(QUERY_CDYLIB_BUDGET, 0u64, 0u64, 0u64) == QUERY_STATUS_UNAVAILABLE
+        assert rt_query(QUERY_PACK_SWAP_STATUS_JSON, 0u64, 0u64, 0u64) == QUERY_STATUS_UNAVAILABLE
+        assert rt_query(QUERY_CLOT_SLOT_MCNT, 0u64, 0u64, 0u64) == QUERY_STATUS_UNAVAILABLE
+        assert rt_query(QUERY_CLOT_SLOT_MCNT, 256u64, 0u64, 0u64) == -1i64
+        assert rt_query(QUERY_XRAY_JSON, 0u64, 0u64, 0u64) == QUERY_STATUS_UNAVAILABLE
+        assert rt_query(QUERY_XRAY_SNAP, 0u64, 0u64, 0u64) == 0i64
+        assert rt_query(QUERY_TIMELINE_JSON, 0u64, 0u64, 0u64) == QUERY_STATUS_UNAVAILABLE
+        assert rt_query(QUERY_TIMELINE_ACTION, 0u64, 0u64, 0u64) == 0i64
+        assert rt_query(QUERY_AGENT_PACK_LOAD, 0u64, 0u64, 0u64) == 0i64
+        assert rt_query(QUERY_CLIENT_NOTICE, 0u64, 0u64, 0u64) == 0i64
+        assert rt_query(QUERY_PORT_BUS_JSON, 0u64, 0u64, 0u64) == QUERY_STATUS_UNAVAILABLE
+        assert rt_query(32u64, 0u64, 0u64, 0u64) == -1i64
+
+        // Shutdown resets dev_flags_locked; post-init dispatch locks dev_flags even if never set.
+        rt_shutdown()
+        sp_reset_clean_core_flags()
+        test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_4_1, 0u32)
+        assert rt_init(f_addr, 0u64) == 0i32
+        let _d0: u32 = rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK)
+        assert sp_call_c_set_config(0u64, "marrow.ctl.dev_flags", "dev=1;auto_confirm=0") == CTL_ERR_DENIED
+    }
+}
+
+test "spine_fuzz_fault_headless_gated_all_five_hooks" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        defer RtC.mrt_free(f_addr)
+        rt_shutdown()
+        sp_reset_clean_core_flags()
+        defer {
+            rt_shutdown()
+            sp_reset_clean_core_flags()
+        }
+        test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_4_1, wire.HOST_FLAG_HEADLESS)
+        assert rt_init(f_addr, 0u64) == 0i32
+
+        // Validation of mask/skip/count.
+        assert sp_call_c_set_config(0u64, "marrow.ctl.fuzz_fault", "mask=32;skip=0;count=1") == CTL_ERR_INVALID
+        assert sp_call_c_set_config(0u64, "marrow.ctl.fuzz_fault", "mask=1;skip=65536;count=1") == CTL_ERR_INVALID
+        assert sp_call_c_set_config(0u64, "marrow.ctl.fuzz_fault", "mask=1;skip=0;count=65536") == CTL_ERR_INVALID
+        assert sp_call_c_set_config(0u64, "marrow.ctl.fuzz_fault", "mask=1;skip=0") == CTL_ERR_INVALID
+
+        // skip=1, count=2 on set_player_slot (bit 0).
+        assert sp_call_c_set_config(0u64, "marrow.ctl.fuzz_fault", "mask=1;skip=1;count=2") == CTL_OK
+        let bh: u64 = bridge_handle()
+        let item_k: resource.ResourceKey = resource.key_from_bits(std.hash.xxh64("minecraft:iron_ingot", 0u64))
+        let sh: marrow.StackHandle = marrow.StackHandle { key: item_k, amount: 4i64, aux_val: 0u64 }
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].sim.players.clear()
+            b_sl[0u64].sim.players.push(marrow.SimPlayer.new(1u32, 0i32, marrow.Vec3d { x: 0.0, y: 64.0, z: 0.0 }, ai.ENTITY_NULL))
+            assert rtw_set_player_slot(mut b_sl[0u64], 1u32, 0u16, sh)   // skipped (1 -> 0)
+            assert !rtw_set_player_slot(mut b_sl[0u64], 1u32, 1u16, sh)  // fail 1
+            assert !rtw_set_player_slot(mut b_sl[0u64], 1u32, 1u16, sh)  // fail 2 (auto-clears mask)
+            assert rtw_set_player_slot(mut b_sl[0u64], 1u32, 1u16, sh)   // succeeds again
+
+            // Defense in depth: even with mask set directly, non-headless never triggers.
+            b_sl[0u64].host_flags = 0u32
+            b_sl[0u64].fuzz_fault_mask = FUZZ_FAULT_ALL_MASK
+            b_sl[0u64].fuzz_fault_skip = 0u16
+            b_sl[0u64].fuzz_fault_count = 0xFFFFu16
+            assert !rt_consume_fuzz_fault(mut b_sl[0u64], FUZZ_FAULT_SET_PLAYER_SLOT)
+            b_sl[0u64].host_flags = wire.HOST_FLAG_HEADLESS
+
+            // set_carried (bit 1), drop_item (bit 2), component_intern (bit 3), save_blob (bit 4).
+            b_sl[0u64].fuzz_fault_mask = FUZZ_FAULT_SET_CARRIED
+            b_sl[0u64].fuzz_fault_count = 1u16
+            assert !rtw_set_carried(mut b_sl[0u64], 1u32, sh)
+            assert rtw_set_carried(mut b_sl[0u64], 1u32, sh)
+
+            b_sl[0u64].fuzz_fault_mask = FUZZ_FAULT_DROP_ITEM
+            b_sl[0u64].fuzz_fault_count = 1u16
+            let rs: resource.ResourceStack = resource.ResourceStack { key: item_k, amount: 2i64 }
+            let pos: marrow.Vec3d = marrow.Vec3d { x: 1.0, y: 64.0, z: 1.0 }
+            assert ai.EntityId.is_null(rtw_drop_item(mut b_sl[0u64], 0i32, pos, rs))
+            assert !ai.EntityId.is_null(rtw_drop_item(mut b_sl[0u64], 0i32, pos, rs))
+
+            b_sl[0u64].fuzz_fault_mask = FUZZ_FAULT_COMPONENT_INTERN
+            b_sl[0u64].fuzz_fault_count = 1u16
+            let mcp: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+            let mid: u32 = marrow.COMPONENT_BLOOD_META_ID_MIN
+            assert !svc_ww_component_intern(mut b_sl[0u64], mid, mcp)
+            assert svc_ww_component_intern(mut b_sl[0u64], mid, mcp)
+
+            b_sl[0u64].fuzz_fault_mask = FUZZ_FAULT_SAVE_BLOB
+            b_sl[0u64].fuzz_fault_count = 0xFFFFu16
+            assert !rtw_save_blob(mut b_sl[0u64], 99u64, mcp)
+            assert !rtw_save_blob(mut b_sl[0u64], 99u64, mcp)
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+
+        // "clear" disarms persistent 0xFFFF fault.
+        assert sp_call_c_set_config(0u64, "marrow.ctl.fuzz_fault", "clear") == CTL_OK
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            let mcp: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+            assert rtw_save_blob(mut b_sl[0u64], 99u64, mcp)
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+    }
+}
+
+test "spine_max_stack_enforcement_and_offline_meta_invalid" {
+    provide { sys.SysC, RtC } {
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        let sc: u64 = lt_alloc_ring(4096u64)
+        let cc: u64 = lt_alloc_ring(4096u64)
+        defer RtC.mrt_free(f_addr)
+        defer RtC.mrt_free(sc)
+        defer RtC.mrt_free(cc)
+
+        let b: HostBridge = HostBridge.new()
+        b.frame_addr = f_addr
+        b.is_headless_sim = false
+        b.world_borrowed = true
+        b.ring_routes.is_dual = true
+        b.ring_routes.server_cmd = sc
+        b.ring_routes.client_cmd = cc
+        let eid: u64 = 77u64
+        b.local_player_entity_id = eid
+        assert world_mirror.upsert_player(mut b.world_mirror.players, world_mirror.mirrored_player_new(eid, 1u64, 2u64, "Alex"))
+
+        let pick_h: u64 = std.hash.xxh64("minecraft:diamond_pickaxe", 0u64)
+        let pearl_h: u64 = std.hash.xxh64("minecraft:ender_pearl", 0u64)
+        let mid1_h: u64 = std.hash.xxh64("minecraft:snowball", 0u64)
+        let big99_h: u64 = std.hash.xxh64("minecraft:stone", 0u64)
+        let plain_h: u64 = std.hash.xxh64("minecraft:dirt", 0u64)
+        let ruby_h: u64 = content.id_hash("demo", "ruby_16")
+
+        // MCNT item with max_stack = 16.
+        let cpb: content.ContentPackBuilder = content.ContentPackBuilder.new()
+        let rdef: content.ItemDef = lt_sample_item_def()
+        rdef.max_stack = 16u16
+        content.ContentPackBuilder.add_item(mut cpb, "demo", "ruby_16", rdef)
+        b.sim.content_pack = content.ContentPackBuilder.finish(move cpb)
+
+        // Slot 0: pickaxe (max_stack = 1). Slot 1: ender_pearl (max_stack = 16).
+        // Slot 2: snowball with stale max_stack = 64, overridden by MID1 to 16.
+        // Slot 3: stone (meta_id = 5) with MID1 max_stack = 99.
+        assert world_mirror.set_player_slot(mut b.world_mirror.players, eid, 0u8, world_mirror.MirrorStack { item_hash: pick_h, count: 1i32, max_stack: 1i32, meta_id: 0u32 }, 1u32)
+        assert world_mirror.set_player_slot(mut b.world_mirror.players, eid, 1u8, world_mirror.MirrorStack { item_hash: pearl_h, count: 4i32, max_stack: 16i32, meta_id: 0u32 }, 1u32)
+        assert world_mirror.set_player_slot(mut b.world_mirror.players, eid, 2u8, world_mirror.MirrorStack { item_hash: mid1_h, count: 1i32, max_stack: 64i32, meta_id: 0u32 }, 1u32)
+        assert world_mirror.set_player_slot(mut b.world_mirror.players, eid, 3u8, world_mirror.MirrorStack { item_hash: big99_h, count: 10i32, max_stack: 64i32, meta_id: 5u32 }, 1u32)
+        let no_ench: [world_mirror.MirroredItemEnchantment; 0] = []
+        let no_str: [str; 0] = []
+        let .Some(m16) = world_mirror.encode_mid1_set(eid, 2u32, 16u32, 0u32, 0u32, 0u32, 0u64, no_ench, "", "", "", "", no_str, no_str) else { assert false; return }
+        let .Some(m99) = world_mirror.encode_mid1_set(eid, 3u32, 99u32, 0u32, 0u32, 0u32, 0u64, no_ench, "", "", "", "", no_str, no_str) else { assert false; return }
+        assert world_mirror.apply_player_item_details_mid1(mut b.world_mirror.players, m16.view_of())
+        assert world_mirror.apply_player_item_details_mid1(mut b.world_mirror.players, m99.view_of())
+
+        let pop_buf: [u8; 64] = [0u8; 64]
+        // (1) prev slot max_stack = 1 rejects 2 before pushing server_cmd.
+        assert !rtw_set_player_slot(mut b, 0u32, 0u16, marrow.StackHandle { key: resource.key_from_bits(pick_h), amount: 2i64, aux_val: 0u64 })
+        assert dual_ring_cmd_pop(sc, mut pop_buf).is_none()
+        assert rtw_set_player_slot(mut b, 0u32, 0u16, marrow.StackHandle { key: resource.key_from_bits(pick_h), amount: 1i64, aux_val: 0u64 })
+        assert dual_ring_cmd_pop(sc, mut pop_buf).is_some()
+
+        // (2) 42-slot scan finds pearl max_stack = 16 for empty slot 10 and carried.
+        assert !rtw_set_player_slot(mut b, 0u32, 10u16, marrow.StackHandle { key: resource.key_from_bits(pearl_h), amount: 17i64, aux_val: 0u64 })
+        assert !rtw_set_carried(mut b, 0u32, marrow.StackHandle { key: resource.key_from_bits(pearl_h), amount: 17i64, aux_val: 0u64 })
+        assert dual_ring_cmd_pop(sc, mut pop_buf).is_none()
+        assert rtw_set_player_slot(mut b, 0u32, 10u16, marrow.StackHandle { key: resource.key_from_bits(pearl_h), amount: 16i64, aux_val: 0u64 })
+        assert rtw_set_carried(mut b, 0u32, marrow.StackHandle { key: resource.key_from_bits(pearl_h), amount: 16i64, aux_val: 0u64 })
+        assert dual_ring_cmd_pop(sc, mut pop_buf).is_some()
+        assert dual_ring_cmd_pop(sc, mut pop_buf).is_some()
+
+        // (2b) MID1 overrides stale 64 -> 16 and 64 -> 99.
+        assert !rtw_set_player_slot(mut b, 0u32, 11u16, marrow.StackHandle { key: resource.key_from_bits(mid1_h), amount: 17i64, aux_val: 0u64 })
+        assert rtw_set_player_slot(mut b, 0u32, 11u16, marrow.StackHandle { key: resource.key_from_bits(mid1_h), amount: 16i64, aux_val: 0u64 })
+        assert !rtw_set_player_slot(mut b, 0u32, 12u16, marrow.StackHandle { key: resource.key_from_bits(big99_h), amount: 100i64, aux_val: 5u64 })
+        assert rtw_set_player_slot(mut b, 0u32, 12u16, marrow.StackHandle { key: resource.key_from_bits(big99_h), amount: 99i64, aux_val: 5u64 })
+
+        // (3) MCNT ItemDef.max_stack = 16.
+        assert !rtw_set_player_slot(mut b, 0u32, 13u16, marrow.StackHandle { key: resource.key_from_bits(ruby_h), amount: 17i64, aux_val: 0u64 })
+        assert rtw_set_player_slot(mut b, 0u32, 13u16, marrow.StackHandle { key: resource.key_from_bits(ruby_h), amount: 16i64, aux_val: 0u64 })
+
+        // (4) known_item_max_stack remembers pickaxe = 1 after clearing slot 0 (meta_id == 0 only).
+        assert rtw_set_player_slot(mut b, 0u32, 0u16, marrow.stack_handle_empty())
+        assert b.known_item_max_stack.lookup(pick_h) == .Some(1u16)
+        assert !rtw_set_player_slot(mut b, 0u32, 14u16, marrow.StackHandle { key: resource.key_from_bits(pick_h), amount: 2i64, aux_val: 0u64 })
+        assert rtw_set_player_slot(mut b, 0u32, 14u16, marrow.StackHandle { key: resource.key_from_bits(pick_h), amount: 1i64, aux_val: 0u64 })
+        // Stateful (meta_id != 0) is never cached into known_item_max_stack.
+        rt_record_known_item_max_stack(mut b, big99_h, 5u32, 99i32)
+        assert b.known_item_max_stack.lookup(big99_h).is_none()
+
+        // (4b) Stale MID1 invalidation: count-only update preserves MID1; changing (item_hash, meta_id) clears it.
+        assert rtw_set_player_slot(mut b, 0u32, 2u16, marrow.StackHandle { key: resource.key_from_bits(mid1_h), amount: 8i64, aux_val: 0u64 })
+        assert world_mirror.get_player_item_details(b.world_mirror.players, eid, 2u16).is_some()
+        // Overwrite slot 2 (MID1=16 snowball) with plain dirt -> stale MID1=16 cleared, dirt x 64 allowed.
+        assert rtw_set_player_slot(mut b, 0u32, 2u16, marrow.StackHandle { key: resource.key_from_bits(plain_h), amount: 1i64, aux_val: 0u64 })
+        assert world_mirror.get_player_item_details(b.world_mirror.players, eid, 2u16).is_none()
+        assert rtw_set_player_slot(mut b, 0u32, 2u16, marrow.StackHandle { key: resource.key_from_bits(plain_h), amount: 64i64, aux_val: 0u64 })
+        assert b.known_item_max_stack.lookup(mid1_h) == .Some(16u16)
+        // Overwrite slot 3 (MID1=99 stone meta=5) with pickaxe (max_stack=1) -> stale MID1=99 cleared, pickaxe x 2 rejected.
+        assert rtw_set_player_slot(mut b, 0u32, 3u16, marrow.StackHandle { key: resource.key_from_bits(pick_h), amount: 1i64, aux_val: 0u64 })
+        assert world_mirror.get_player_item_details(b.world_mirror.players, eid, 3u16).is_none()
+        assert !rtw_set_player_slot(mut b, 0u32, 3u16, marrow.StackHandle { key: resource.key_from_bits(pick_h), amount: 2i64, aux_val: 0u64 })
+        // Same stale-MID1 invalidation on carried slot (41).
+        let .Some(mc99) = world_mirror.encode_mid1_set(eid, world_mirror.PLAYER_CARRIED_SLOT.to_u32(), 99u32, 0u32, 0u32, 0u32, 0u64, no_ench, "", "", "", "", no_str, no_str) else { assert false; return }
+        assert world_mirror.apply_player_item_details_mid1(mut b.world_mirror.players, mc99.view_of())
+        assert rtw_set_carried(mut b, 0u32, marrow.StackHandle { key: resource.key_from_bits(pick_h), amount: 1i64, aux_val: 0u64 })
+        assert world_mirror.get_player_item_details(b.world_mirror.players, eid, world_mirror.PLAYER_CARRIED_SLOT.to_u16()).is_none()
+        assert !rtw_set_carried(mut b, 0u32, marrow.StackHandle { key: resource.key_from_bits(pick_h), amount: 2i64, aux_val: 0u64 })
+
+        // Default ceiling: 64 for unknown meta_id == 0, 99 for unknown meta_id != 0.
+        assert !rtw_set_player_slot(mut b, 0u32, 15u16, marrow.StackHandle { key: resource.key_from_bits(plain_h), amount: 65i64, aux_val: 0u64 })
+        assert rtw_set_player_slot(mut b, 0u32, 15u16, marrow.StackHandle { key: resource.key_from_bits(plain_h), amount: 64i64, aux_val: 0u64 })
+        assert !rtw_set_carried(mut b, 0u32, marrow.StackHandle { key: resource.key_from_bits(plain_h), amount: 100i64, aux_val: 9u64 })
+        assert rtw_set_carried(mut b, 0u32, marrow.StackHandle { key: resource.key_from_bits(plain_h), amount: 99i64, aux_val: 9u64 })
+
+        // Offline mode: META_ID_INVALID rejected on both prev and incoming stack, plus max_stack.
+        let ob: HostBridge = HostBridge.new()
+        ob.sim.players.push(marrow.SimPlayer.new(1u32, 0i32, marrow.Vec3d { x: 0.0, y: 64.0, z: 0.0 }, ai.ENTITY_NULL))
+        let bad_sh: marrow.StackHandle = marrow.StackHandle { key: resource.key_from_bits(plain_h), amount: 1i64, aux_val: RT_META_ID_INVALID.to_u64() }
+        let ok_sh: marrow.StackHandle = marrow.StackHandle { key: resource.key_from_bits(plain_h), amount: 1i64, aux_val: 0u64 }
+        assert !rtw_set_player_slot(mut ob, 1u32, 0u16, bad_sh)
+        assert !rtw_set_carried(mut ob, 1u32, bad_sh)
+        ob.sim.players[0u64].inv[0u64] = bad_sh
+        ob.sim.players[0u64].cursor = bad_sh
+        assert !rtw_set_player_slot(mut ob, 1u32, 0u16, ok_sh)
+        assert !rtw_set_player_slot(mut ob, 1u32, 0u16, marrow.stack_handle_empty())
+        assert !rtw_set_carried(mut ob, 1u32, ok_sh)
+        assert !rtw_set_carried(mut ob, 1u32, marrow.stack_handle_empty())
+        assert !rtw_set_player_slot(mut ob, 1u32, 1u16, marrow.StackHandle { key: resource.key_from_bits(plain_h), amount: 65i64, aux_val: 0u64 })
+        assert rtw_set_player_slot(mut ob, 1u32, 1u16, marrow.StackHandle { key: resource.key_from_bits(plain_h), amount: 64i64, aux_val: 0u64 })
+    }
+}
+
+test "spine_builtin_ui_theme_reservation_and_hook_gating" {
+    provide { sys.SysC } {
+        let th: kit_studio.StudioTheme = builtin_studio_theme()
+        assert th.tokens.border_outer == 0x060606FFu32
+        assert th.tokens.surface_bg == 0x222222FFu32
+        assert th.tokens.bevel_light == 0x3E3E3EFFu32
+        assert th.tokens.bevel_dark == 0x121212FFu32
+        assert th.tokens.slot_bg == 0x141414FFu32
+        assert th.tokens.slot_bevel_dark == 0x090909FFu32
+        assert th.tokens.slot_bevel_light == 0x383838FFu32
+        assert th.tokens.surface_1 == 0x101010FFu32
+        assert th.tokens.border_inner == 0x4A4A4AFFu32
+        assert th.tokens.border_focus == 0xF2F2EFFFu32
+        assert th.tokens.surface_2 == 0x343434FFu32
+        assert th.tokens.surface_3 == 0x444444FFu32
+        assert th.tokens.accent == 0xB81D34FFu32
+        assert th.tokens.text_primary == 0xF2F2EFFFu32
+        assert th.tokens.text_secondary == 0xB5B5B0FFu32
+        assert th.tokens.text_muted == 0x80807CFFu32
+        assert th.tokens.success == 0x6BD586FFu32
+        assert th.tokens.warning == 0xF2CF76FFu32
+        assert th.tokens.danger == 0xF17471FFu32
+        assert th.tokens.radius_sm == 0u8 && th.tokens.radius_md == 0u8 && th.tokens.radius_lg == 0u8
+        assert th.tokens.use_bevels
+        assert builtin_studio_theme_for_mode(theme.ThemeMode.HighContrast) == kit_studio.StudioTheme.high_contrast()
+
+        // 0xFF00+ guard on both open_screen and open_local_screen, and close_local_screen protection.
+        let b: HostBridge = HostBridge.new()
+        b.sim.players.push(marrow.SimPlayer.new(1u32, 0i32, marrow.Vec3d { x: 0.0, y: 64.0, z: 0.0 }, ai.ENTITY_NULL))
+        assert !rtw_open_screen(mut b, 1u32, 0xFF00u16, 0i32, 0i32, 64i32, 0i32)
+        assert !rtw_open_screen(mut b, 1u32, SCREEN_WORKBENCH, 0i32, 0i32, 64i32, 0i32)
+        assert !rtw_open_screen(mut b, 1u32, SCREEN_TIMELINE, 0i32, 0i32, 64i32, 0i32)
+        assert !rtw_open_screen(mut b, 1u32, 0xFFFFu16, 0i32, 0i32, 64i32, 0i32)
+        assert !rtw_open_local_screen(mut b, 0xFF00u16)
+        assert !rtw_open_local_screen(mut b, SCREEN_WORKBENCH)
+        assert !rtw_open_local_screen(mut b, 0xFFFFu16)
+        assert rtw_open_local_screen(mut b, 0xFEFFu16)
+        assert rtw_close_local_screen(mut b)
+        assert rtw_open_local_screen_unchecked(mut b, SCREEN_WORKBENCH)
+        assert !rtw_close_local_screen(mut b)
+        assert rtw_close_screen(mut b)
+
+        // Zero-tax hook gating.
+        let core: RuntimeCore = RuntimeCore.new()
+        let empty: Vec<ModMeta> = Vec.new<ModMeta>()
+        assert rt_builtin_ui_extra_hooks(core) == 0u64
+        core.pending_builtin_screen = SCREEN_WORKBENCH
+        let want_bi: u64 = wire.HOOK_HUD_2D | wire.HOOK_INPUT | wire.HOOK_FRAME_BEGIN | wire.HOOK_FRAME_END | wire.HOOK_CLIENT_TICK
+        assert (compute_active_hooks(core, empty) & want_bi) == want_bi
+        core.host_flags = wire.HOST_FLAG_SERVER
+        assert rt_builtin_ui_extra_hooks(core) == 0u64
+        core.host_flags = 0u32
+        core.pending_builtin_screen = 0u16
+        core.prev_builtin_screen_open = true
+        assert (compute_active_hooks(core, empty) & wire.HOOK_HUD_2D) != 0u64
+        core.prev_builtin_screen_open = false
+        core.xray_enabled = true
+        assert (compute_active_hooks(core, empty) & (wire.HOOK_WORLD_RENDER_INSTANCED | wire.HOOK_HUD_2D))
+            == (wire.HOOK_WORLD_RENDER_INSTANCED | wire.HOOK_HUD_2D)
+        core.xray_enabled = false
+        core.wb_toast_active = true
+        assert (compute_active_hooks(core, empty) & wire.HOOK_HUD_2D) != 0u64
+        core.wb_toast_active = false
+        assert rt_builtin_ui_extra_hooks(core) == 0u64
+    }
+}
+
+test "spine_builtin_ui_deferred_open_escape_and_input_isolation" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        let ce: u64 = lt_alloc_ring(4096u64)
+        let cc: u64 = lt_alloc_ring(4096u64)
+        let sc: u64 = lt_alloc_ring(4096u64)
+        defer RtC.mrt_free(f_addr)
+        defer RtC.mrt_free(ce)
+        defer RtC.mrt_free(cc)
+        defer RtC.mrt_free(sc)
+        rt_shutdown()
+        sp_reset_clean_core_flags()
+        defer {
+            rt_shutdown()
+            sp_reset_clean_core_flags()
+        }
+        test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_4_1, wire.HOST_FLAG_HEADLESS)
+        raw_write_u64(f_addr + wire.HF_CLIENT_EVENT_RING_ADDR, ce)
+        raw_write_u64(f_addr + wire.HF_CLIENT_CMD_RING_ADDR, cc)
+        raw_write_u64(f_addr + wire.HF_SERVER_CMD_RING_ADDR, sc)
+        assert rt_init(f_addr, 0u64) == 0i32
+
+        // Register a mock dynamic mod subscribed to HOOK_INPUT | HOOK_HUD_2D.
+        let sh: u64 = std.hot.box_new<SpineDynState>(SpineDynState {
+            now_h: 0u64,
+            srv_tick_advance_ns: 0u64,
+            hud_advance_ns: 0u64,
+            input_calls: 0u32,
+            srv_tick_calls: 0u32,
+            hud_calls: 0u32,
+            cfg_reload_calls: 0u32,
+            load_calls: 0u32,
+            last_typed_len: 99u64,
+            last_srv_tick_seen: 0u64,
+            last_cli_tick_seen: 0u64,
+        })
+        {
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            c_sl[0u64].loader.slots[0u64].active = true
+            c_sl[0u64].loader.slots[0u64].enabled = true
+            c_sl[0u64].loader.slots[0u64].hooks_mask = wire.HOOK_INPUT | wire.HOOK_HUD_2D
+            c_sl[0u64].loader.active_hooks_mask = wire.HOOK_INPUT | wire.HOOK_HUD_2D
+            c_sl[0u64].active_dyn_slots_valid = false
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+
+        // Invalid payload rejected; valid 0xFF01 queues deferred open while ChatScreen (1) is open.
+        assert sp_call_c_set_config(0u64, "marrow.ctl.ui.open_builtin", "0xFF99") == CTL_ERR_INVALID
+        raw_write_u32(f_addr + wire.HF_MC_SCREEN_OPEN, 1u32)
+        assert sp_call_c_set_config(0u64, "marrow.ctl.ui.open_builtin", "0xFF01") == CTL_OK
+
+        let pop_buf: [u8; 64] = [0u8; 64]
+        provide { SpineMockDyn(sh) } {
+            // Tick 1: ChatScreen still open -> stays pending, no CMD_OPEN_SCREEN emitted.
+            let _t1: u32 = rt_dispatch_inner(f_addr, wire.HOOK_CLIENT_TICK)
+            assert dual_ring_cmd_pop(cc, mut pop_buf).is_none()
+            {
+                let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+                let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+                let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+                assert c_sl[0u64].builtin_screen == 0u16
+                assert c_sl[0u64].pending_builtin_screen == SCREEN_WORKBENCH
+                rt_box_put<RuntimeCore>(ch, move c_bx)
+            }
+
+            // Tick 2: ChatScreen closed (0) -> opens 0xFF01, pushes CMD_OPEN_SCREEN(1, 0xFF01), ungrabs cursor.
+            raw_write_u32(f_addr + wire.HF_MC_SCREEN_OPEN, 0u32)
+            let t2: u32 = rt_dispatch_inner(f_addr, wire.HOOK_CLIENT_TICK)
+            assert (t2 & wire.OUT_UNGRAB_CURSOR) != 0u32
+            let .Some((op, fl, len)) = dual_ring_cmd_pop(cc, mut pop_buf) else { assert false; return }
+            assert op == wire.CMD_OPEN_SCREEN && fl == 1u16 && len == 16u32
+            assert wire.get_u16_le(pop_buf, 2u64) == SCREEN_WORKBENCH
+
+            // Host echoes RT_MC_SCREEN_MARROW.
+            raw_write_u32(f_addr + wire.HF_MC_SCREEN_OPEN, 1u32 | RT_MC_SCREEN_MARROW)
+
+            // HOOK_INPUT is isolated from dynamic mods, and typed_chars are hidden on HOOK_HUD_2D.
+            {
+                let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+                let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+                let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+                c_sl[0u64].typed_chars.push('s')
+                rt_box_put<RuntimeCore>(ch, move c_bx)
+            }
+            sp_push_key(ce, 65u32, 1i32)
+            let _in1: u32 = rt_dispatch_inner(f_addr, wire.HOOK_INPUT)
+            sp_push_key(ce, 65u32, 0i32)
+            let _hud1: u32 = rt_dispatch_inner(f_addr, wire.HOOK_HUD_2D)
+            {
+                let st: SpineDynState = std.hot.box_take<SpineDynState>(sh)
+                assert st.input_calls == 0u32
+                assert st.hud_calls == 1u32
+                assert st.last_typed_len == 0u64
+                std.hot.box_put<SpineDynState>(sh, move st)
+            }
+
+            // Focus a live UiRole.Input node: 1st Escape blurs without closing 0xFF01.
+            {
+                let uh: u64 = ui_handle()
+                let u_bx: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh)
+                let u_sl: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut u_bx)
+                ui.set_owner_mod(mut u_sl[0u64], "marrow")
+                ui.push_ui_node(
+                    mut u_sl[0u64],
+                    "wb.prompt",
+                    marrow.UiRole.Input,
+                    "",
+                    0.0f32,
+                    false,
+                    true,
+                    true,
+                    marrow.Rect { x: 10.0f32, y: 10.0f32, w: 100.0f32, h: 16.0f32 },
+                )
+                u_sl[0u64].focused_id = "mod:marrow/wb.prompt"
+                ui.set_owner_mod(mut u_sl[0u64], "")
+                rt_box_put<ui.UiContext>(uh, move u_bx)
+            }
+            sp_push_key(ce, marrow.KEY_ESCAPE, 1i32)
+            let esc1: u32 = rt_dispatch_inner(f_addr, wire.HOOK_INPUT)
+            sp_push_key(ce, marrow.KEY_ESCAPE, 0i32)
+            let _esc1_up: u32 = rt_dispatch_inner(f_addr, wire.HOOK_INPUT)
+            assert (esc1 & wire.OUT_CANCEL_EVENT) != 0u32
+            assert dual_ring_cmd_pop(cc, mut pop_buf).is_none()
+            {
+                let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+                let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+                let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+                assert c_sl[0u64].builtin_screen == SCREEN_WORKBENCH
+                rt_box_put<RuntimeCore>(ch, move c_bx)
+                let uh: u64 = ui_handle()
+                let u_bx: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh)
+                let u_sl: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut u_bx)
+                assert u_sl[0u64].focused_id.is_empty()
+                rt_box_put<ui.UiContext>(uh, move u_bx)
+            }
+
+            // 2nd Escape closes 0xFF01 and emits CMD_OPEN_SCREEN(0) + OUT_GRAB_CURSOR | OUT_CANCEL_EVENT.
+            sp_push_key(ce, marrow.KEY_ESCAPE, 1i32)
+            let esc2: u32 = rt_dispatch_inner(f_addr, wire.HOOK_INPUT)
+            sp_push_key(ce, marrow.KEY_ESCAPE, 0i32)
+            assert (esc2 & (wire.OUT_CANCEL_EVENT | wire.OUT_GRAB_CURSOR))
+                == (wire.OUT_CANCEL_EVENT | wire.OUT_GRAB_CURSOR)
+            let .Some((cop, cfl, _clen)) = dual_ring_cmd_pop(cc, mut pop_buf) else { assert false; return }
+            assert cop == wire.CMD_OPEN_SCREEN && cfl == 0u16
+            {
+                let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+                let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+                let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+                assert c_sl[0u64].builtin_screen == 0u16
+                rt_box_put<RuntimeCore>(ch, move c_bx)
+            }
+
+            // After closing, HOOK_INPUT reaches the dynamic mod again.
+            raw_write_u32(f_addr + wire.HF_MC_SCREEN_OPEN, 0u32)
+            sp_push_key(ce, 66u32, 1i32)
+            let _in2: u32 = rt_dispatch_inner(f_addr, wire.HOOK_INPUT)
+            sp_push_key(ce, 66u32, 0i32)
+            let st_end: SpineDynState = std.hot.box_take<SpineDynState>(sh)
+            assert st_end.input_calls == 1u32
+            std.hot.box_put<SpineDynState>(sh, move st_end)
+        }
+
+        // Dedicated server denies open_builtin, allows close.
+        {
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            c_sl[0u64].host_flags = wire.HOST_FLAG_SERVER
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+        assert sp_call_c_set_config(0u64, "marrow.ctl.ui.open_builtin", "0xFF02") == CTL_ERR_DENIED
+        assert sp_call_c_set_config(0u64, "marrow.ctl.ui.open_builtin", "close") == CTL_OK
+        let _drop: bool = std.hot.try_box_drop<SpineDynState>(sh)
+    }
+}
+
+test "spine_double_click_reset_on_close_hide_and_shutdown" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        defer RtC.mrt_free(f_addr)
+        rt_shutdown()
+        sp_reset_clean_core_flags()
+        defer {
+            rt_shutdown()
+            sp_reset_clean_core_flags()
+        }
+        test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_4_1, wire.HOST_FLAG_HEADLESS)
+        raw_write_u64(f_addr + wire.HF_WALL_TIME_NS, 1_000_000_000u64)
+        assert rt_init(f_addr, 0u64) == 0i32
+        let uh: u64 = ui_handle()
+
+        // Frame 1: screen open, arm double-click.
+        raw_write_u32(f_addr + wire.HF_MC_SCREEN_OPEN, 1u32)
+        let _h1: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        {
+            let u_bx: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh)
+            let u_sl: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut u_bx)
+            assert !ui.DoubleClickState.record_click(mut u_sl[0u64].double_click, 11u64, 20.0f32, 20.0f32, 1000u64)
+            assert u_sl[0u64].double_click.armed
+            rt_box_put<ui.UiContext>(uh, move u_bx)
+        }
+
+        // Frame 2: screen closed -> double-click disarmed.
+        raw_write_u32(f_addr + wire.HF_MC_SCREEN_OPEN, 0u32)
+        raw_write_u64(f_addr + wire.HF_WALL_TIME_NS, 1_050_000_000u64)
+        let _h2: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        {
+            let u_bx: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh)
+            let u_sl: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut u_bx)
+            assert !u_sl[0u64].double_click.armed
+            assert !ui.DoubleClickState.record_click(mut u_sl[0u64].double_click, 11u64, 20.0f32, 20.0f32, 1050u64)
+            assert u_sl[0u64].double_click.armed
+            rt_box_put<ui.UiContext>(uh, move u_bx)
+        }
+
+        // Frame 3: hud_hidden = true -> double-click disarmed (even with 0 HUD mods).
+        assert test_set_cfg(0u64, gpu.HUD_HIDDEN_CFG_KEY, "true") == 0i32
+        raw_write_u64(f_addr + wire.HF_WALL_TIME_NS, 1_100_000_000u64)
+        let _h3: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        {
+            let u_bx: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh)
+            let u_sl: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut u_bx)
+            assert !u_sl[0u64].double_click.armed
+            assert !ui.DoubleClickState.record_click(mut u_sl[0u64].double_click, 11u64, 20.0f32, 20.0f32, 1100u64)
+            assert u_sl[0u64].double_click.armed
+            rt_box_put<ui.UiContext>(uh, move u_bx)
+        }
+
+        // rt_shutdown also disarms double-click.
+        rt_shutdown()
+        {
+            let u_bx: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh)
+            let u_sl: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut u_bx)
+            assert !u_sl[0u64].double_click.armed
+            rt_box_put<ui.UiContext>(uh, move u_bx)
+        }
+    }
+}
+
+test "spine_op_core_tick_and_server_tick_us_profiler" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Random.Live } {
+        let now_h: u64 = std.hot.box_new<u64>(10_000_000u64)
+        let sh: u64 = std.hot.box_new<SpineDynState>(SpineDynState {
+            now_h: now_h,
+            srv_tick_advance_ns: 2_500_000u64, // 2500 us
+            hud_advance_ns: 77_000u64,         // 77 us
+            input_calls: 0u32,
+            srv_tick_calls: 0u32,
+            hud_calls: 0u32,
+            cfg_reload_calls: 0u32,
+            load_calls: 0u32,
+            last_typed_len: 0u64,
+            last_srv_tick_seen: 0u64,
+            last_cli_tick_seen: 0u64,
+        })
+        provide { MockVarClock(now_h) } {
+            let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+            defer RtC.mrt_free(f_addr)
+            rt_shutdown()
+            sp_reset_clean_core_flags()
+            defer {
+                rt_shutdown()
+                sp_reset_clean_core_flags()
+            }
+            test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_4_1, wire.HOST_FLAG_HEADLESS)
+            raw_write_u64(f_addr + wire.HF_FRAME_INDEX, 9001u64)
+            raw_write_u64(f_addr + wire.HF_SERVER_TICK, 4242u64)
+            assert rt_init(f_addr, 0u64) == 0i32
+
+            // Slot 0: .Both mod (SERVER_TICK | CLIENT_TICK | HUD_2D).
+            // Slot 1: client-only mod (HUD_2D only).
+            {
+                let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+                let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+                let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+                c_sl[0u64].agent.profiler = diag.FrameProfiler.new()
+                c_sl[0u64].loader.slots[0u64].active = true
+                c_sl[0u64].loader.slots[0u64].enabled = true
+                c_sl[0u64].loader.slots[0u64].hooks_mask = wire.HOOK_SERVER_TICK | wire.HOOK_CLIENT_TICK | wire.HOOK_HUD_2D
+                c_sl[0u64].loader.slots[1u64].active = true
+                c_sl[0u64].loader.slots[1u64].enabled = true
+                c_sl[0u64].loader.slots[1u64].hooks_mask = wire.HOOK_HUD_2D
+                c_sl[0u64].loader.active_hooks_mask = wire.HOOK_SERVER_TICK | wire.HOOK_CLIENT_TICK | wire.HOOK_HUD_2D
+                c_sl[0u64].active_dyn_slots_valid = false
+                rt_box_put<RuntimeCore>(ch, move c_bx)
+            }
+
+            provide { SpineMockDyn(sh) } {
+                let _s: u32 = rt_dispatch_inner(f_addr, wire.HOOK_SERVER_TICK)
+                let _c: u32 = rt_dispatch_inner(f_addr, wire.HOOK_CLIENT_TICK)
+                let _h: u32 = rt_dispatch_inner(f_addr, wire.HOOK_HUD_2D)
+            }
+
+            let st: SpineDynState = std.hot.box_take<SpineDynState>(sh)
+            assert st.last_srv_tick_seen == 4242u64
+            assert st.last_cli_tick_seen == 9001u64
+            std.hot.box_put<SpineDynState>(sh, move st)
+
+            // Verify OP_CORE_TICK directly via svc_dispatch_with_handles.
+            let out_addr: u64 = RtC.mrt_alloc_zero(8u64)
+            defer RtC.mrt_free(out_addr)
+            let bh: u64 = bridge_handle()
+            let uh: u64 = ui_handle()
+            {
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                b_sl[0u64].is_server_hook = true
+                rt_box_put<HostBridge>(bh, move b_bx)
+            }
+            assert svc_dispatch_with_handles(abi_vtable.SVC_CORE, abi_vtable.SVC_BIT_CORE, BMOD_SLOT_FLAG_ACTIVE, 0u64, 0u32, marrow.OP_CORE_TICK, 0u64, 0u32, out_addr, 8u32, uh, bh) == 8i32
+            assert raw_read_u64(out_addr) == 4242u64
+            {
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                b_sl[0u64].is_server_hook = false
+                rt_box_put<HostBridge>(bh, move b_bx)
+            }
+            assert svc_dispatch_with_handles(abi_vtable.SVC_CORE, abi_vtable.SVC_BIT_CORE, BMOD_SLOT_FLAG_ACTIVE, 0u64, 0u32, marrow.OP_CORE_TICK, 0u64, 0u32, out_addr, 8u32, uh, bh) == 8i32
+            assert raw_read_u64(out_addr) == 9001u64
+
+            // server_tick_us includes the 2500 us mod tick; HUD_2D did NOT overwrite slot 0's timing.
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            let sum: diag.StatSummary = diag.RingStats.summary(c_sl[0u64].agent.profiler.server_tick_us)
+            assert sum.count == 1u32 && sum.max_us == 2500u32
+            assert c_sl[0u64].agent.profiler.slot_last_us[0u64] == 2500u32
+            assert c_sl[0u64].agent.profiler.slot_ewma_us[0u64] == 2500u32
+            assert c_sl[0u64].agent.profiler.slot_max_us[0u64] == 2500u32
+            assert c_sl[0u64].loader.slots[0u64].last_us == 2500u32
+            assert c_sl[0u64].agent.mod_last_us[0u64] == 2500u32
+            // Client-only slot 1 still gets its HUD_2D timing in last_us without polluting server_tick profiler.
+            assert c_sl[0u64].loader.slots[1u64].last_us == 77u32
+            assert c_sl[0u64].agent.mod_last_us[1u64] == 77u32
+            assert c_sl[0u64].agent.profiler.slot_max_us[1u64] == 0u32
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+        let _d1: bool = std.hot.try_box_drop<SpineDynState>(sh)
+        let _d2: bool = std.hot.try_box_drop<u64>(now_h)
+    }
+}
+
+test "spine_pack_swap_staging_and_allowed_svc_mask" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv } {
+        let _res: bool = try {
+            let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow_spine_")?
+            let dir: str = td.path().clone()
+            defer std.r#test.TempDir.close_quiet(move td)
+
+            let spec: [FusedSiblingEntry; 1] = [
+                FusedSiblingEntry { id: "bothmod", caps_mask: manifest.CAP_WORLD_WRITE, hooks_mask: wire.HOOK_INIT },
+            ]
+            let clot_path: str = path_join(dir, "bothmod.clot")
+            std.sys.Fs.write_atomic(clot_path, lt_build_fused_mod_clot(spec, true).view_of())?
+
+            let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+            defer RtC.mrt_free(f_addr)
+            rt_shutdown()
+            sp_reset_clean_core_flags()
+            defer {
+                rt_shutdown()
+                sp_reset_clean_core_flags()
+            }
+            test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_4_1, wire.HOST_FLAG_HEADLESS)
+            assert test_set_cfg(wire.HOST_FLAG_HEADLESS.to_u64(), "game_dir", dir) == 0i32
+            assert rt_init(f_addr, 0u64) == 0i32
+
+            // Enable pack_swap_staging: rt_mmap_clot mounts without attempting to load the fake .bmod.
+            {
+                let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+                let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+                let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+                c_sl[0u64].pack_swap_staging = true
+                c_sl[0u64].loader.failed_mod_ids.clear()
+                rt_box_put<RuntimeCore>(ch, move c_bx)
+            }
+            let pb: [u8] = clot_path
+            let p_addr: u64 = RtC.mrt_alloc_zero(pb.len())
+            defer RtC.mrt_free(p_addr)
+            sys.SysC.msys_mem_write(p_addr, pb)
+            let sz: i64 = rt_mmap_clot(0u64, p_addr, pb.len())
+            assert sz > 0i64
+
+            let sh: u64 = std.hot.box_new<SpineDynState>(SpineDynState {
+                now_h: 0u64, srv_tick_advance_ns: 0u64, hud_advance_ns: 0u64,
+                input_calls: 0u32, srv_tick_calls: 0u32, hud_calls: 0u32,
+                cfg_reload_calls: 0u32, load_calls: 0u32, last_typed_len: 0u64,
+                last_srv_tick_seen: 0u64, last_cli_tick_seen: 0u64,
+            })
+            {
+                let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+                let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+                let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+                assert c_sl[0u64].loader.failed_mod_ids.len() == 0u64
+                assert !c_sl[0u64].loader.slots[0u64].active
+                // try_load_clot_bmod_post_init_with_dyn also skips while staging.
+                provide { SpineMockDyn(sh) } {
+                    try_load_clot_bmod_post_init_with_dyn(mut c_sl[0u64], 0u32)
+                }
+                rt_box_put<RuntimeCore>(ch, move c_bx)
+            }
+            let st: SpineDynState = std.hot.box_take<SpineDynState>(sh)
+            assert st.load_calls == 0u32
+            std.hot.box_put<SpineDynState>(sh, move st)
+            let _ds: bool = std.hot.try_box_drop<SpineDynState>(sh)
+
+            // allowed_svc_mask stays separate from host_svc_caps_mask:
+            // 1) A .bmod requesting SVC_BIT_ADMIN is rejected under RT_SVC_REMOTE_BASE_MASK.
+            let cache_dir: str = path_join(dir, BMOD_CACHE_LEAF)
+            let mst_bad: std.sync.Shared<std.sync.Mutex<MockFusedState>> = std.sync.Shared.new_mutex<MockFusedState>(MockFusedState {
+                hdr_hooks: wire.HOOK_INIT,
+                hdr_caps: abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_ADMIN,
+                mode: 0u32,
+                fail_init: false,
+                loaded_slots: Vec.new<u32>(),
+                retired_slots: Vec.new<u32>(),
+                init_calls: 0u32,
+                init_ok: false,
+                ui_owner_seen: "",
+                ui_owner_restored: false,
+                init_sibling_denied_rc: 0i32,
+            })
+            defer std.sync.Shared.release_mutex<MockFusedState>(move mst_bad)
+            {
+                let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+                let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+                let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+                c_sl[0u64].host_svc_caps_mask = RT_SVC_CLIENT_REMOTE_MASK
+                let rc_bad: i32 = provide { MockFusedDyn(mst_bad) } {
+                    rt_load_clot_bmod_slot_with_dyn(mut c_sl[0u64], 0u32, cache_dir, f_addr, RT_SVC_REMOTE_BASE_MASK)
+                }
+                assert rc_bad == LOADER_ERR_HEADER
+                rt_box_put<RuntimeCore>(ch, move c_bx)
+            }
+
+            // 2) A .Both .bmod declaring CORE | WORLD_WRITE loads cleanly under RT_SVC_REMOTE_BASE_MASK
+            //    while host_svc_caps_mask = RT_SVC_CLIENT_REMOTE_MASK strips WORLD_WRITE from granted_caps.
+            let mst_ok: std.sync.Shared<std.sync.Mutex<MockFusedState>> = std.sync.Shared.new_mutex<MockFusedState>(MockFusedState {
+                hdr_hooks: wire.HOOK_INIT,
+                hdr_caps: abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_WORLD_WRITE,
+                mode: 0u32,
+                fail_init: false,
+                loaded_slots: Vec.new<u32>(),
+                retired_slots: Vec.new<u32>(),
+                init_calls: 0u32,
+                init_ok: false,
+                ui_owner_seen: "",
+                ui_owner_restored: false,
+                init_sibling_denied_rc: 0i32,
+            })
+            defer std.sync.Shared.release_mutex<MockFusedState>(move mst_ok)
+            {
+                let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+                let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+                let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+                let rc_ok: i32 = provide { MockFusedDyn(mst_ok) } {
+                    rt_load_clot_bmod_slot_with_dyn(mut c_sl[0u64], 0u32, cache_dir, f_addr, RT_SVC_REMOTE_BASE_MASK)
+                }
+                assert rc_ok >= 0i32
+                let su: u64 = rc_ok.to_u64()
+                assert (c_sl[0u64].loader.slots[su].granted_caps & abi_vtable.SVC_BIT_CORE) != 0u64
+                assert (c_sl[0u64].loader.slots[su].granted_caps & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64
+                assert (RtC.mrt_slot_caps_get(rc_ok.to_u32()) & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64
+                rt_box_put<RuntimeCore>(ch, move c_bx)
+            }
+            true
+        } catch {
+            _ => { assert false; false },
+        }
+    }
+}

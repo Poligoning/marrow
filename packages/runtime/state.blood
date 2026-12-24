@@ -150,6 +150,42 @@ pub const RT_SVC_DEDICATED_SERVER_MASK: u64 = abi_vtable.SVC_ALL_MASK & (~RT_SVC
 /// `abi_vtable.SVC_BIT_*` mask advertised by a remote client-only host (`0xFEEF`).
 pub const RT_SVC_CLIENT_REMOTE_MASK: u64 = abi_vtable.SVC_ALL_MASK & (~RT_SVC_SERVER_ONLY_MASK)
 
+/// Base declared-capability policy mask (`0x27EF`) for remote and workbench `.bmod` loads.
+/// Kept separate from `host_svc_caps_mask` so `.Both` mods declaring `.WorldWrite` load
+/// on remote clients while `SVC_BIT_WORLD_WRITE` stays denied at call time.
+pub const RT_SVC_REMOTE_BASE_MASK: u64 = abi_vtable.SVC_ALL_MASK & (~(
+    abi_vtable.SVC_BIT_ADMIN
+        | abi_vtable.SVC_BIT_INPUT_WRITE
+        | abi_vtable.SVC_BIT_MENU_WRITE
+        | abi_vtable.SVC_BIT_MIC
+        | abi_vtable.SVC_BIT_FILES
+))
+
+/// `HostBridge.sim_cmd_mode`: live command-ring egress (default).
+pub const SIM_CMD_LIVE: u8 = 0u8
+/// `HostBridge.sim_cmd_mode`: coalesce outbound server commands into `SLOT_SIM_SINK`.
+pub const SIM_CMD_COALESCE: u8 = 1u8
+/// `HostBridge.sim_cmd_mode`: dry-run forecast mode (record undo, suppress egress).
+pub const SIM_CMD_FORECAST: u8 = 2u8
+
+/// `HostBridge.fuzz_fault_mask` bit 0: fail `WorldWrite.set_player_slot`.
+pub const FUZZ_FAULT_SET_PLAYER_SLOT: u8 = 1u8 << 0u8
+/// `HostBridge.fuzz_fault_mask` bit 1: fail `WorldWrite.set_carried`.
+pub const FUZZ_FAULT_SET_CARRIED: u8 = 1u8 << 1u8
+/// `HostBridge.fuzz_fault_mask` bit 2: fail `WorldWrite.drop_item`.
+pub const FUZZ_FAULT_DROP_ITEM: u8 = 1u8 << 2u8
+/// `HostBridge.fuzz_fault_mask` bit 3: fail `WorldWrite.component_intern`.
+pub const FUZZ_FAULT_COMPONENT_INTERN: u8 = 1u8 << 3u8
+/// `HostBridge.fuzz_fault_mask` bit 4: fail `Save.save_blob`.
+pub const FUZZ_FAULT_SAVE_BLOB: u8 = 1u8 << 4u8
+/// Union of all defined `FUZZ_FAULT_*` bits (`0x1F`).
+pub const FUZZ_FAULT_ALL_MASK: u8 = 0x1Fu8
+
+/// Vanilla Minecraft `26.4.1` hard ceiling on `DataComponents.MAX_STACK_SIZE`.
+pub const RT_VANILLA_MAX_STACK_HARD: i32 = 99i32
+/// Upper bound on cached `meta_id == 0` entries in `HostBridge.known_item_max_stack`.
+pub const RT_MAX_KNOWN_ITEM_MAX_STACK: u64 = 16384u64
+
 /// Returns the default `abi_vtable.SVC_BIT_*` host capability mask for `host_flags`.
 @budget(max_heap_allocs: 0)
 pub fn rt_default_host_svc_caps(host_flags: u32) -> u64 {
@@ -317,7 +353,15 @@ priv const DUAL_EVENT_DRAIN_LIMIT: u32 = 4096u32
 priv const DUAL_DIAG_MAX_FIELD_BYTES: u64 = 65535u64
 priv const DUAL_F32_MAX_F64: f64 = 3.4028234663852886e38f64
 priv const SLOT_UI: u32 = 1u32
+// Slot 2 is SLOT_JOB_POOL (jobs.blood / MRT_SLOT_IDX_JOB_POOL in c/rt_slot.c).
 priv const SLOT_BRIDGE: u32 = 3u32
+// Slots 4..7 are SLOT_AGENT_MOUSE_MIRROR, SLOT_RUNTIME_FLAGS, SLOT_GL_AUX, SLOT_WORKER_POOL.
+// Lazily allocated extension std.Box slots (0 until first use; reset in rt_shutdown_ext_slots).
+priv const SLOT_PORT_TELEM: u32 = 8u32
+priv const SLOT_TIMELINE: u32 = 9u32
+priv const SLOT_PACK_SWAP: u32 = 10u32
+priv const SLOT_WORKBENCH: u32 = 11u32
+priv const SLOT_SIM_SINK: u32 = 12u32
 
 priv const CLOT_HEADER_AND_DIR: u64 = 320u64
 priv const CLOT_MIN_SECTIONS: u64 = 10u64
@@ -939,6 +983,22 @@ pub struct HostBridge {
     pub net_head_since_ns: [u64; 2]
     /// Lazy heap-boxed `MBN1` bulk-networking state (`None` until first use or ring bind).
     pub bulk_net: Option<std.Box<BulkNetState>>
+    /// Latest server tick counter synced from `wire.HF_SERVER_TICK` (returned by `OP_CORE_TICK` on server hooks).
+    pub server_tick: u64
+    /// Outbound command routing mode (`SIM_CMD_LIVE`, `SIM_CMD_COALESCE`, or `SIM_CMD_FORECAST`).
+    pub sim_cmd_mode: u8
+    /// `true` when zero-alloc `PortBus` telemetry recording is active in `SLOT_PORT_TELEM`.
+    pub port_telem_enabled: bool
+    /// `true` when mid-world `APPEND_ONLY` `MCNT` definition IDs are active in `SLOT_PACK_SWAP`.
+    pub def_id_append_mode: bool
+    /// Headless-only fault-injection bitmask (`FUZZ_FAULT_*`; `0` when disabled).
+    pub fuzz_fault_mask: u8
+    /// Number of matching operations allowed to succeed before injecting a fault.
+    pub fuzz_fault_skip: u16
+    /// Remaining consecutive matching operations to fail (`0xFFFF` = fail all until cleared).
+    pub fuzz_fault_count: u16
+    /// Cached canonical `item_hash -> max_stack` map for plain (`meta_id == 0`) items only.
+    pub known_item_max_stack: Map<u64, u16>
 }
 
 /// Active in-memory `.mvid` (`MVID1`) lossless stream accumulator flushed atomically on stop.
@@ -1268,6 +1328,28 @@ pub struct RuntimeCore {
     pub mod_log_rates: Vec<ModLogRateEntry>
     /// `true` when at least one `mod_log_rates` entry has a non-zero `suppressed` count awaiting rollover.
     pub mod_log_has_suppressed: bool
+    /// Monotonic pack-swap epoch incremented across runtime pack rebuilds and live appends.
+    pub pack_epoch: u64
+    /// Currently open built-in `MarrowScreen` ID (`0`, `SCREEN_WORKBENCH`, or `SCREEN_TIMELINE`).
+    pub builtin_screen: u16
+    /// Built-in `MarrowScreen` ID queued for 1-tick deferred open once `HF_MC_SCREEN_OPEN == 0`.
+    pub pending_builtin_screen: u16
+    /// `true` when the `PortBus` X-Ray 3D overlay and HUD plate are enabled.
+    pub xray_enabled: bool
+    /// Previous `HOOK_HUD_2D` value of `builtin_screen != 0` for 1-frame `OUT_GRAB_CURSOR` edge handling.
+    pub prev_builtin_screen_open: bool
+    /// `true` while a compact Mod Workbench active-job HUD toast should render.
+    pub wb_toast_active: bool
+    /// `true` when local developer mode is enabled (immutable once `dev_flags_locked` is set).
+    pub dev_mode: bool
+    /// `true` when per-session workbench agent confirmation is auto-accepted (immutable once locked).
+    pub dev_auto_confirm: bool
+    /// `true` after the first `marrow.ctl.dev_flags` call or the first post-init dispatch.
+    pub dev_flags_locked: bool
+    /// `true` while attached to an unpublished local integrated singleplayer server.
+    pub local_singleplayer: bool
+    /// `true` while batch-mounting `.clot`s for a pack swap (defers `.bmod` loading in `rt_mmap_clot`).
+    pub pack_swap_staging: bool
 }
 
 /// Constructs an empty `wire.HostFrame`.
@@ -1506,7 +1588,43 @@ pub fn HostBridge.new() -> HostBridge {
         net_head_channel: [0u64; 2],
         net_head_since_ns: [0u64; 2],
         bulk_net: .None,
+        server_tick: 0u64,
+        sim_cmd_mode: SIM_CMD_LIVE,
+        port_telem_enabled: false,
+        def_id_append_mode: false,
+        fuzz_fault_mask: 0u8,
+        fuzz_fault_skip: 0u16,
+        fuzz_fault_count: 0u16,
+        known_item_max_stack: Map.new<u64, u16>(),
     }
+}
+
+/// Consumes one armed headless-only fault-injection trigger for `bit` (`FUZZ_FAULT_*`).
+/// Returns `false` immediately in a single byte check when disabled, and always returns
+/// `false` when `wire.HOST_FLAG_HEADLESS` is unset on `b.host_flags`.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn rt_consume_fuzz_fault(mut b: HostBridge, bit: u8) -> bool {
+    if (b.fuzz_fault_mask & bit) == 0u8 {
+        return false
+    }
+    if (b.host_flags & wire.HOST_FLAG_HEADLESS) == 0u32 {
+        return false
+    }
+    if b.fuzz_fault_count == 0u16 {
+        return false
+    }
+    if b.fuzz_fault_skip > 0u16 {
+        b.fuzz_fault_skip -= 1u16
+        return false
+    }
+    if b.fuzz_fault_count != 0xFFFFu16 {
+        b.fuzz_fault_count -= 1u16
+        if b.fuzz_fault_count == 0u16 {
+            b.fuzz_fault_mask = 0u8
+        }
+    }
+    true
 }
 
 /// Registers a canonical UTF-8 `"ns:path"` resource name for `item_hash` (either packed
@@ -2398,6 +2516,17 @@ pub fn RuntimeCore.new() -> RuntimeCore {
         shader_zip_last_err_msg: "",
         mod_log_rates: Vec.new<ModLogRateEntry>(),
         mod_log_has_suppressed: false,
+        pack_epoch: 0u64,
+        builtin_screen: 0u16,
+        pending_builtin_screen: 0u16,
+        xray_enabled: false,
+        prev_builtin_screen_open: false,
+        wb_toast_active: false,
+        dev_mode: false,
+        dev_auto_confirm: false,
+        dev_flags_locked: false,
+        local_singleplayer: false,
+        pack_swap_staging: false,
     }
     core.shader_host.active_pack = 0u32
     core.shader_host.committed_pack = 0u32
@@ -3289,8 +3418,28 @@ pub fn rt_bridge_cmd_push(
     flags: u16,
     payload: [u8],
 ) -> bool needs { sys.SysC } {
+    let domain: u8 = cmd_domain_for_opcode(opcode, b.is_server_hook)
+    rt_bridge_cmd_push_domain(b, domain, opcode, flags, payload)
+}
+
+/// Pushes a command from `HostBridge` to an explicit dual-ring `domain` (`CMD_DOMAIN_CLIENT` or
+/// `CMD_DOMAIN_SERVER`), reporting drops to `b.diag_ring_addr`, or falling back to the legacy `CmdRing`.
+///
+/// Both `rt_bridge_cmd_push` and server-domain `CMD_CHAT` broadcasts (`OP_ADMIN_BROADCAST`) funnel
+/// through this single helper so command-sink interception covers every bridge command write.
+pub fn rt_bridge_cmd_push_domain(
+    b: HostBridge,
+    domain: u8,
+    opcode: u16,
+    flags: u16,
+    payload: [u8],
+) -> bool needs { sys.SysC } {
     if b.ring_routes.is_dual {
-        let target: u64 = cmd_target_ring(b.ring_routes, b.is_server_hook, opcode)
+        let target: u64 = if domain == CMD_DOMAIN_CLIENT {
+            b.ring_routes.client_cmd
+        } else {
+            b.ring_routes.server_cmd
+        }
         if target == 0u64 {
             let _d: bool = dual_ring_diag_push(
                 b.diag_ring_addr,
@@ -8202,6 +8351,14 @@ pub struct ModCfgStore {
     pub any_dirty: bool
     /// Monotonic nanosecond timestamp when pending dirty state was first observed (`0` when clean).
     pub dirty_since_ns: u64
+    /// Server-pushed `<mod_id>.<subkey>` config overlay kept separate from `host_overrides` and `b.config`.
+    pub server_overlay: Map<str, str>
+    /// Mod IDs owned by the active remote server pack (excludes retained local client-only mods).
+    pub server_mod_ids: Set<str>
+    /// `true` while connected to a remote server session.
+    pub remote_session: bool
+    /// Per-server config directory (`<game_dir>/.marrow/servers/<key>/config`) for redirected remote writes.
+    pub remote_cfg_dir: str
 }
 
 /// Creates an empty `ModCfgStore`.
@@ -8211,6 +8368,10 @@ pub fn ModCfgStore.new() -> ModCfgStore {
         host_overrides: Set.new<str>(),
         any_dirty: false,
         dirty_since_ns: 0u64,
+        server_overlay: Map.new<str, str>(),
+        server_mod_ids: Set.new<str>(),
+        remote_session: false,
+        remote_cfg_dir: "",
     }
 }
 
@@ -8637,6 +8798,10 @@ pub fn mod_cfg_reset_session(mut b: HostBridge) {
     rt_clear_shared_ephemeral_ui_cfg(mut b)
     b.mod_cfg.buckets.clear()
     b.mod_cfg.host_overrides.clear()
+    b.mod_cfg.server_overlay.clear()
+    b.mod_cfg.server_mod_ids.clear()
+    b.mod_cfg.remote_session = false
+    b.mod_cfg.remote_cfg_dir = ""
     b.mod_cfg.any_dirty = false
     b.mod_cfg.dirty_since_ns = 0u64
 }
@@ -8919,6 +9084,9 @@ pub fn compute_active_hooks(
         if is_client {
             mask = mask | wire.HOOK_CLIENT_TICK
         }
+    }
+    if is_client {
+        mask = mask | rt_builtin_ui_extra_hooks(core)
     }
     mask
 }

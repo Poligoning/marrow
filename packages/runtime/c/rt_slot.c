@@ -27,7 +27,7 @@ static SRWLOCK g_mrt_lock = SRWLOCK_INIT;
 static pthread_mutex_t g_mrt_lock = PTHREAD_MUTEX_INITIALIZER;
 #endif
 
-#define MRT_SLOT_COUNT 8u
+#define MRT_SLOT_COUNT 13u
 #define MRT_SCRATCH_CAP 65536u
 #define MRT_MOD_SLOTS 256u
 #define MRT_VTABLE_WORDS 24u // 24 * 8 = 192 bytes

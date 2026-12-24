@@ -4561,12 +4561,13 @@ test "svc_slot_ex_ghost_double_click_and_nbt_hash_key_distinct" {
         assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot, marrow.OP_UI_SLOT_EX, req.view_of(), mut out) == 4i32
         assert out[0u64] == 1u8 && marrow.decode_slot_action(out) == .Some(marrow.SlotAction.PickupAll)
 
-        // Second click 150 ms later (within 250 ms window) emits PickupAllMatching (tag 9).
+        // Second click 150 ms later (within 250 ms window) on the now-empty slot emits PickupAllMatching (tag 9).
+        let req_empty: Vec<u8> = lt_encode_slot_ex_req("dc_slot", marrow.item_view_empty(), slot_r, marrow.SLOT_FLAG_DARK)
         let u2: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
         ui.begin_frame_logical(mut u2, 320i32, 200i32, 1.0f32, 20.0f32, 19.0f32, true, true, 0.0f32)
         ui.set_frame_time_ms(mut u2, 1150u64)
         rt_slot_put<ui.UiContext>(uh, move u2)
-        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot, marrow.OP_UI_SLOT_EX, req.view_of(), mut out) == 4i32
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot, marrow.OP_UI_SLOT_EX, req_empty.view_of(), mut out) == 4i32
         assert out[0u64] == 9u8 && marrow.decode_slot_action(out) == .Some(marrow.SlotAction.PickupAllMatching)
 
         // Click after 250 ms gap resets to single-click PickupAll (tag 1).
@@ -4577,12 +4578,20 @@ test "svc_slot_ex_ghost_double_click_and_nbt_hash_key_distinct" {
         assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot, marrow.OP_UI_SLOT_EX, req.view_of(), mut out) == 4i32
         assert out[0u64] == 1u8
 
-        // Explicit set_double_click works on SLOT_FLAG_NO_FRAME as well.
+        // Second click within 250 ms on a still-occupied slot stays PickupAll (tag 1).
+        let u3_occ: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+        ui.begin_frame_logical(mut u3_occ, 320i32, 200i32, 1.0f32, 20.0f32, 19.0f32, true, true, 0.0f32)
+        ui.set_frame_time_ms(mut u3_occ, 1600u64)
+        rt_slot_put<ui.UiContext>(uh, move u3_occ)
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot, marrow.OP_UI_SLOT_EX, req.view_of(), mut out) == 4i32
+        assert out[0u64] == 1u8 && marrow.decode_slot_action(out) == .Some(marrow.SlotAction.PickupAll)
+
+        // Explicit set_double_click works on an empty SLOT_FLAG_NO_FRAME slot as well.
         let u4: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
         ui.begin_frame_logical(mut u4, 320i32, 200i32, 1.0f32, 19.0f32, 19.0f32, false, false, 0.0f32)
         ui.set_double_click(mut u4, true)
         rt_slot_put<ui.UiContext>(uh, move u4)
-        let req_nf: Vec<u8> = lt_encode_slot_ex_req("dc_nf", marrow.item_view_clone(book_b), slot_r, marrow.SLOT_FLAG_NO_FRAME | marrow.SLOT_FLAG_GHOST)
+        let req_nf: Vec<u8> = lt_encode_slot_ex_req("dc_nf", marrow.item_view_empty(), slot_r, marrow.SLOT_FLAG_NO_FRAME | marrow.SLOT_FLAG_GHOST)
         assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot, marrow.OP_UI_SLOT_EX, req_nf.view_of(), mut out) == 4i32
         assert out[0u64] == 9u8
     }

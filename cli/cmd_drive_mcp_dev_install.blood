@@ -1098,7 +1098,7 @@ priv fn dev_rebuild_once(
     }
     let t0: u64 = std.sys.Clock.now()
     let lib_path: str = pjoin(pjoin(pjoin(game_dir, ".marrow"), "dev"), lib_name)
-    let mod_ids: Vec<str> = match build_mod_library_with_db(mod_dir, sdk_dir, false, lib_path, db_dir) {
+    let mod_ids: Vec<str> = match build_mod_library_with_db(mod_dir, sdk_dir, false, lib_path, db_dir, false) {
         .Ok { value } => move value,
         .Err { error } => {
             let dt_ms: f64 = (std.sys.Clock.now() - t0).to_f64() / 1000000.0f64

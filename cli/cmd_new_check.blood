@@ -249,7 +249,43 @@ pub fn gen_new_tests(mod_ns: str, use_ui: bool, use_gpu: bool, use_world: bool) 
     bytes_to_str_lossy(b)
 }
 
-priv const NEW_USAGE: str = "usage: marrow new <mod-id> [--dir <path>] [--ui] [--gpu] [--world|--sim] [--json]"
+/// Generates a minimal, zero-capability `marrow.blood` for `marrow new --empty`.
+pub fn gen_new_empty_manifest(mod_id: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("Mod {\n")
+    b.push_str("    id: \"")
+    b.push_str(mod_id)
+    b.push_str("\"\n")
+    b.push_str("    name: \"")
+    b.push_str(mod_id)
+    b.push_str("\"\n")
+    b.push_str("    version: \"0.1.0\"\n")
+    b.push_str("    sdk: \"^")
+    b.push_str(wire.MARROW_VERSION)
+    b.push_str("\"\n")
+    b.push_str("    side: .Both\n")
+    b.push_str("    mc: [\"26.4.1\"]\n")
+    b.push_str("    caps: []\n")
+    b.push_str("    hooks: [.Init]\n")
+    b.push_str("    deps: []\n")
+    b.push_str("}\n")
+    bytes_to_str_lossy(b)
+}
+
+/// Generates a minimal, clean single-file `lib.blood` for `marrow new --empty`
+/// with no world writes or side effects.
+pub fn gen_new_empty_lib(mod_ns: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("namespace ")
+    b.push_str(mod_ns)
+    b.push_str("\n\n")
+    b.push_str("/// Runs once when the mod initializes.\n")
+    b.push_str("pub fn on_init() needs { marrow.Core } {\n")
+    b.push_str("}\n")
+    bytes_to_str_lossy(b)
+}
+
+priv const NEW_USAGE: str = "usage: marrow new <mod-id> [--dir <path>] [--empty] [--ui] [--gpu] [--world|--sim] [--json]"
 
 /// Returns `true` when `id` is a valid mod identifier (1..=64 ASCII bytes, starting with `[a-z]`,
 /// followed by `[a-z0-9_-]`).
@@ -281,6 +317,7 @@ priv fn cmd_new(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
     }
     let mod_id: str = ""
     let out_dir: str = ""
+    let use_empty: bool = false
     let use_ui: bool = false
     let use_gpu: bool = false
     let use_world: bool = false
@@ -295,6 +332,8 @@ priv fn cmd_new(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
         } else if a == "--dir" && i + 1u64 < args.len() {
             i += 1u64
             out_dir = args[i].clone()
+        } else if a == "--empty" {
+            use_empty = true
         } else if a == "--ui" {
             use_ui = true
         } else if a == "--gpu" {
@@ -310,6 +349,10 @@ priv fn cmd_new(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
             return 2u8
         }
         i += 1u64
+    }
+    if use_empty && (use_ui || use_gpu || use_world) {
+        cli_err_out(as_json, "--empty cannot be combined with --ui, --gpu, --world, or --sim")
+        return 2u8
     }
     if mod_id.len() == 0u64 {
         cli_err_out(as_json, "missing <mod-id>")
@@ -332,7 +375,12 @@ priv fn cmd_new(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
     let p_lib: str = pjoin(out_dir, "lib.blood")
     let p_tst: str = pjoin(out_dir, "tests.blood")
     // Never write over a mod that is already there.
-    for p in [p_pkg.clone(), p_man.clone(), p_lib.clone(), p_tst.clone()] {
+    let guard_paths: Vec<str> = if use_empty {
+        [p_pkg.clone(), p_man.clone(), p_lib.clone()]
+    } else {
+        [p_pkg.clone(), p_man.clone(), p_lib.clone(), p_tst.clone()]
+    }
+    for p in guard_paths {
         if fs_exists(p) {
             cli_err_out(as_json, "${p} already exists; choose another mod id or --dir")
             return 1u8
@@ -345,10 +393,24 @@ priv fn cmd_new(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
     } else {
         gen_new_package_with_unloaded(mod_ns, unloaded_manifest)
     }
+    let man_text: str = if use_empty {
+        gen_new_empty_manifest(mod_id)
+    } else {
+        gen_new_manifest(mod_id, use_ui, use_gpu, use_world)
+    }
+    let lib_text: str = if use_empty {
+        gen_new_empty_lib(mod_ns)
+    } else {
+        gen_new_lib(mod_ns, use_ui, use_gpu, use_world)
+    }
     let ok1: bool = fs_write_text(p_pkg, pkg_text)
-    let ok2: bool = fs_write_text(p_man, gen_new_manifest(mod_id, use_ui, use_gpu, use_world))
-    let ok3: bool = fs_write_text(p_lib, gen_new_lib(mod_ns, use_ui, use_gpu, use_world))
-    let ok4: bool = fs_write_text(p_tst, gen_new_tests(mod_ns, use_ui, use_gpu, use_world))
+    let ok2: bool = fs_write_text(p_man, man_text)
+    let ok3: bool = fs_write_text(p_lib, lib_text)
+    let ok4: bool = if use_empty {
+        true
+    } else {
+        fs_write_text(p_tst, gen_new_tests(mod_ns, use_ui, use_gpu, use_world))
+    }
     if !ok1 || !ok2 || !ok3 || !ok4 {
         cli_err_out(as_json, "failed to write one or more files into ${out_dir}")
         return 1u8
@@ -361,18 +423,30 @@ priv fn cmd_new(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
         json_push_str(mut jb, mod_ns)
         jb.push_str(",\"dir\":")
         json_push_str(mut jb, out_dir)
-        jb.push_str(",\"files\":[\"package.blood\",\"marrow.blood\",\"lib.blood\",\"tests.blood\"]}")
+        if use_empty {
+            jb.push_str(",\"files\":[\"package.blood\",\"marrow.blood\",\"lib.blood\"]}")
+        } else {
+            jb.push_str(",\"files\":[\"package.blood\",\"marrow.blood\",\"lib.blood\",\"tests.blood\"]}")
+        }
         out_line(bytes_to_str_lossy(jb))
     } else {
         out_line("created mod ${mod_id} (namespace ${mod_ns}) in ${out_dir}/")
-        out_line("  package.blood  marrow.blood  lib.blood  tests.blood")
+        if use_empty {
+            out_line("  package.blood  marrow.blood  lib.blood")
+        } else {
+            out_line("  package.blood  marrow.blood  lib.blood  tests.blood")
+        }
         if unloaded_manifest != "marrow.blood" {
             let member_rel: str = pparent(unloaded_manifest)
             out_line("note: package.blood sets unloaded: [\"${unloaded_manifest}\"]; add \"${member_rel}\" to workspace.blood members")
         }
-        out_line("next: marrow test ${out_dir}")
-        if !use_ui {
-            out_line("tip: pass --ui to add a visible in-game HUD badge (.Hud capability)")
+        if use_empty {
+            out_line("next: marrow check --sandbox ${out_dir}")
+        } else {
+            out_line("next: marrow test ${out_dir}")
+            if !use_ui {
+                out_line("tip: pass --ui to add a visible in-game HUD badge (.Hud capability)")
+            }
         }
     }
     0u8
@@ -1329,10 +1403,23 @@ priv fn format_check_json_with_warnings(
     violations: Vec<WiringViolation>,
     warnings: Vec<str>,
 ) -> str {
+    format_check_json_full(pkg_count, edge_count, strict_enabled, violations, false, Vec.new<SandboxViolation>(), warnings)
+}
+
+priv fn format_check_json_full(
+    pkg_count: u64,
+    edge_count: u64,
+    strict_enabled: bool,
+    violations: Vec<WiringViolation>,
+    sandbox_enabled: bool,
+    sandbox_violations: Vec<SandboxViolation>,
+    warnings: Vec<str>,
+) -> str {
     let strict_ok: bool = !strict_enabled || violations.len() == 0u64
+    let sandbox_ok: bool = !sandbox_enabled || sandbox_violations.len() == 0u64
     let jb: std.bytes.Bytes = std.bytes.Bytes.new()
     jb.push_str("{\"ok\":")
-    jb.push_str(if strict_ok { "true" } else { "false" })
+    jb.push_str(if strict_ok && sandbox_ok { "true" } else { "false" })
     jb.push_str(",\"packages\":")
     jb.push_u64(pkg_count)
     jb.push_str(",\"edges\":")
@@ -1363,8 +1450,24 @@ priv fn format_check_json_with_warnings(
         }
         jb.push_str("]}")
     }
+    if sandbox_enabled {
+        jb.push_byte(',')
+        sandbox_push_json_field(mut jb, sandbox_violations)
+    }
     jb.push_byte('}')
     bytes_to_str_lossy(jb)
+}
+
+priv fn emit_sandbox_violations_and_exit(as_json: bool, violations: Vec<SandboxViolation>) -> u8 needs { std.sys.Stdio } {
+    if as_json {
+        out_line(format_sandbox_only_json(violations))
+    } else if violations.len() == 0u64 {
+        out_line("ok: sandbox verified (0 violations)")
+    } else {
+        err_line(format_sandbox_violations_text(violations))
+        err_line("error: sandbox found ${violations.len()} violation(s)")
+    }
+    if violations.len() == 0u64 { 0u8 } else { 1u8 }
 }
 
 priv fn check_collect_unwired_hook_warnings(mod_dir: str, mut warnings: Vec<str>) needs { std.sys.Fs } {
@@ -1491,12 +1594,14 @@ priv fn check_load_from_workspace(
     1i32
 }
 
-priv const CHECK_USAGE: str = "usage: marrow check [root] [--blood] [--strict-wiring] [--json]"
+priv const CHECK_USAGE: str = "usage: marrow check [root] [--blood] [--strict-wiring] [--sandbox] [--allow-input-write] [--json]"
 
 priv fn cmd_check(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, sys.SysC } {
     let root: str = "."
     let run_blood: bool = false
     let strict_wiring: bool = false
+    let sandbox: bool = false
+    let allow_input_write: bool = false
     let as_json: bool = has_flag(args, "--json")
     let i: u64 = 1u64
     while i < args.len() {
@@ -1508,6 +1613,10 @@ priv fn cmd_check(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
             run_blood = true
         } else if a == "--strict-wiring" {
             strict_wiring = true
+        } else if a == "--sandbox" {
+            sandbox = true
+        } else if a == "--allow-input-write" {
+            allow_input_write = true
         } else if a == "--json" {
             as_json = true
         } else if a.len() > 0u64 && a.byte(0u64) != '-' {
@@ -1517,6 +1626,56 @@ priv fn cmd_check(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
             return 2u8
         }
         i += 1u64
+    }
+    if allow_input_write && !sandbox {
+        cli_err_out(as_json, "--allow-input-write requires --sandbox")
+        return 2u8
+    }
+
+    let sb_opts: SandboxOptions = SandboxOptions { allow_input_write: allow_input_write }
+    let sb_checked_root: bool = false
+    if sandbox {
+        let root_raw: [u8] = root
+        let is_arch_ext: bool = prim.has_ext_ci(root_raw, ".marrow") || prim.has_ext_ci(root_raw, ".zip")
+        match parity_lstat_res(root) {
+            .Ok(st) => {
+                if st.kind == std.sys.FileKind.Symlink {
+                    let sv: Vec<SandboxViolation> = [SandboxViolation {
+                        rule: "symlink"
+                        path: doc_normalize_path(root)
+                        line: 0u64
+                        message: "target path cannot be a symlink in sandbox mode"
+                    }]
+                    return emit_sandbox_violations_and_exit(as_json, sv)
+                }
+                if st.kind == std.sys.FileKind.File && is_arch_ext {
+                    if run_blood || strict_wiring {
+                        cli_err_out(as_json, "--blood and --strict-wiring cannot be used on an archive file")
+                        return 2u8
+                    }
+                    let av: Vec<SandboxViolation> = check_archive_file_sandbox(root, sb_opts)
+                    return emit_sandbox_violations_and_exit(as_json, av)
+                }
+            },
+            .Err(_) => {
+                if is_arch_ext {
+                    let av: Vec<SandboxViolation> = check_archive_file_sandbox(root, sb_opts)
+                    return emit_sandbox_violations_and_exit(as_json, av)
+                }
+            },
+        }
+        // Run the strict sandbox gate before workspace/DAG loading for single-mod
+        // directories so smuggled workspace.blood, non-SDK deps, and SDK-name
+        // collisions report crisp sandbox violations immediately.
+        let has_root_man: bool = parity_lstat_res(pjoin(root, "marrow.blood")) is .Ok { .. }
+        let has_root_pkg: bool = parity_lstat_res(pjoin(root, "package.blood")) is .Ok { .. }
+        if has_root_man || has_root_pkg {
+            let rv: Vec<SandboxViolation> = check_mod_dir_sandbox(root, sb_opts)
+            if rv.len() > 0u64 {
+                return emit_sandbox_violations_and_exit(as_json, rv)
+            }
+            sb_checked_root = true
+        }
     }
 
     let names: Vec<str> = Vec.new<str>()
@@ -1692,8 +1851,40 @@ priv fn cmd_check(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
         Vec.new<WiringViolation>()
     }
 
+    let sb_violations: Vec<SandboxViolation> = Vec.new<SandboxViolation>()
+    if sandbox && !sb_checked_root {
+        let checked_mods: u64 = 0u64
+        let smi: u64 = 0u64
+        while smi < pkg_dirs.len() {
+            if is_mod[smi] && fs_exists(pjoin(pkg_dirs[smi], "marrow.blood")) {
+                checked_mods += 1u64
+                let mvs: Vec<SandboxViolation> = check_mod_dir_sandbox(pkg_dirs[smi], sb_opts)
+                let prefix: str = doc_normalize_path(pkg_dirs[smi])
+                let mvi: u64 = 0u64
+                while mvi < mvs.len() {
+                    sb_violations.push(SandboxViolation {
+                        rule: mvs[mvi].rule.clone()
+                        path: "${prefix}/${mvs[mvi].path}"
+                        line: mvs[mvi].line
+                        message: mvs[mvi].message.clone()
+                    })
+                    mvi += 1u64
+                }
+            }
+            smi += 1u64
+        }
+        if checked_mods == 0u64 {
+            sb_violations.push(SandboxViolation {
+                rule: "missing_file"
+                path: doc_normalize_path(root)
+                line: 0u64
+                message: "no mod marrow.blood manifests found to sandbox-check"
+            })
+        }
+    }
+
     if as_json {
-        out_line(format_check_json_with_warnings(names.len(), edges.len(), strict_wiring, violations, warnings))
+        out_line(format_check_json_full(names.len(), edges.len(), strict_wiring, violations, sandbox, sb_violations, warnings))
     } else {
         out_line("ok: DAG verified (${names.len()} packages, ${edges.len()} edges, 0 cycles, 0 upward deps)")
         if strict_wiring {
@@ -1712,6 +1903,14 @@ priv fn cmd_check(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
                 err_line("error: strict-wiring found ${violations.len()} violation(s)")
             }
         }
+        if sandbox {
+            if sb_violations.len() == 0u64 {
+                out_line("ok: sandbox verified (0 violations)")
+            } else {
+                err_line(format_sandbox_violations_text(sb_violations))
+                err_line("error: sandbox found ${sb_violations.len()} violation(s)")
+            }
+        }
         let wi: u64 = 0u64
         while wi < warnings.len() {
             err_line("warning: ${warnings[wi]}")
@@ -1719,7 +1918,7 @@ priv fn cmd_check(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
         }
     }
 
-    if strict_wiring && violations.len() > 0u64 {
+    if (strict_wiring && violations.len() > 0u64) || (sandbox && sb_violations.len() > 0u64) {
         return 1u8
     }
 
@@ -1775,6 +1974,17 @@ priv fn cmd_check(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
         bargs.push("check")
         if run_target.len() > 0u64 {
             bargs.push(move run_target)
+        }
+        if sandbox {
+            let env: Vec<str> = sandbox_blood_env()
+            let tres: TimedCmdResult = run_cmd_capture_env_timeout(blood, bargs, run_cwd, .Some(move env), SANDBOX_BUILD_TIMEOUT_MS)
+            if tres.output.len() > 0u64 {
+                if tres.code == 0u8 { out_str(tres.output) } else { err_line(tres.output.trim()) }
+            }
+            if tres.timed_out {
+                err_line("error: blood check timed out after ${SANDBOX_BUILD_TIMEOUT_MS / 1000u64} s (sandbox limit)")
+            }
+            return tres.code
         }
         return run_cmd_inherit(blood, bargs, run_cwd)
     }
@@ -1970,7 +2180,7 @@ priv fn cmd_test(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
 // 4. `marrow build <mod-dir> [--dev|--release] [-o <out>] [--sdk <dir>]`
 // ---------------------------------------------------------------------------
 
-priv const BUILD_USAGE: str = "usage: marrow build <mod-or-mods-dir> [--dev|--release] [-o <out.bmod.ext>] [--sdk <dir>] [--db <dir>] [--json]"
+priv const BUILD_USAGE: str = "usage: marrow build <mod-or-mods-dir> [--dev|--release] [-o <out.bmod.ext>] [--sdk <dir>] [--db <dir>] [--allow-host-caps] [--json]"
 
 priv fn resolve_mod_id_from_dir(mod_dir: str) -> str needs { std.sys.Fs } {
     let mp: str = pjoin(mod_dir, "marrow.blood")
@@ -1998,15 +2208,15 @@ priv fn resolve_mod_id_from_dir(mod_dir: str) -> str needs { std.sys.Fs } {
 
 /// Compiles `mod_dir` into the library `out_path` and returns its mod ids in slot order.
 ///
-/// Host capabilities are allowed here because the running pack decides: a reload never gets a
-/// service its pack was not granted.
+/// Privileged host capabilities (`CAP_HOST_MASK`) are denied by default; callers that
+/// explicitly opt in must pass `allow_host_caps = true` to `build_mod_library_with_db`.
 priv fn build_mod_library(
     mod_dir: str,
     sdk_dir: str,
     release: bool,
     out_path: str,
 ) -> Result<Vec<str>, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
-    build_mod_library_with_db(mod_dir, sdk_dir, release, out_path, "")
+    build_mod_library_with_db(mod_dir, sdk_dir, release, out_path, "", false)
 }
 
 priv fn build_mod_library_with_db(
@@ -2015,8 +2225,9 @@ priv fn build_mod_library_with_db(
     release: bool,
     out_path: str,
     db_dir: str,
+    allow_host_caps: bool,
 ) -> Result<Vec<str>, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
-    match compile_mods_to_bmod_with_db(mod_dir, "", sdk_dir, true, release, "", db_dir) {
+    match compile_mods_to_bmod_with_db(mod_dir, "", sdk_dir, allow_host_caps, release, "", db_dir) {
         .Ok { value } => {
             let parent: str = pparent(out_path)
             if (parent.len() > 0u64 && !fs_mkdir_all(parent)) || !fs_write_bytes(out_path, value.bmod_bytes.view_of()) {
@@ -2038,6 +2249,7 @@ priv fn cmd_build(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
     let out_path: str = ""
     let sdk_dir: str = ""
     let db_dir: str = ""
+    let allow_host: bool = false
     let as_json: bool = has_flag(args, "--json")
     let i: u64 = 1u64
     while i < args.len() {
@@ -2070,6 +2282,8 @@ priv fn cmd_build(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
                 return 2u8
             }
             db_dir = move v
+        } else if a == "--allow-host-caps" {
+            allow_host = true
         } else if a == "--json" {
             as_json = true
         } else if a.len() > 0u64 && a.byte(0u64) != '-' && mod_dir.len() == 0u64 {
@@ -2093,7 +2307,7 @@ priv fn cmd_build(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
     }
 
     let t0: u64 = std.sys.Clock.now()
-    let failure: str = match build_mod_library_with_db(mod_dir, sdk_dir, release, out_path, db_dir) {
+    let failure: str = match build_mod_library_with_db(mod_dir, sdk_dir, release, out_path, db_dir, allow_host) {
         .Ok { .. } => "",
         .Err { error } => move error,
     }
@@ -2141,7 +2355,7 @@ pub fn skill_markdown() -> str {
     b.push_str("\n")
     b.push_str("## 1. Capability-Split SDK v3 (`namespace marrow`, 16 Services, Side-Scoped)\n")
     b.push_str("\n")
-    b.push_str("1. **`marrow.Core`** *(always granted, Common)*: `tick`, `dt`, `wall_time_ns`, `mc_code`, `log`, `rng_seed`, `cfg_get_str`, `event_context`, `cancel_event`, `job_submit`/`job_cancel`/`job_poll`/`job_take`/`job_stats` (with `has_jobs: true` and `marrow.JobCtx`), plus `state_claim`/`state_release`/`state_drop`.\n")
+    b.push_str("1. **`marrow.Core`** *(always granted, Common)*: `tick`, `dt`, `wall_time_ns`, `mc_code`, `log`, `rng_seed`, `cfg_get_str`, `event_context`, `command_text`, `cancel_event`, `job_submit`/`job_cancel`/`job_poll`/`job_take`/`job_stats` (with `has_jobs: true` and `marrow.JobCtx`), plus `marrow.state_claim`/`state_release`/`state_drop`.\n")
     b.push_str("2. **`marrow.Input`** *(`.Input`, Client)*: `key_down`, `key_just_pressed`, `key_just_released`, `mouse_pos`, `mouse_buttons`, `scroll_delta`, `typed_chars`, `mods_mask`, `action_down`, `action_raw_down`, `action_just_pressed`, `view_angles`.\n")
     b.push_str("3. **`marrow.Assets`** *(`.Assets`)*: `read_asset`, `localize`, `asset_exists`.\n")
     b.push_str("4. **`marrow.Net`** *(`.Net`)*: `send_server`, `send_player`, `send_tracking`, `recv`, `bulk_subscribe`, `peer_has_channel`, `bulk_send_player` (Server), `bulk_send_server` (Client), `bulk_cancel`, `bulk_poll`, `bulk_take`, `link_stats`, `bulk_policy`, `share_allowed` (Server).\n")
@@ -2149,7 +2363,7 @@ pub fn skill_markdown() -> str {
     b.push_str("6. **`marrow.Ui`** *(`.Hud`, Client)*: `viewport`, `surface`, `glyph_run`, `nine_slice`, `item`, `slot`, `sense`, `text_edit`, `tooltip`, `push_clip`, `pop_clip`, `gui_screen_open`, `gui_screen_id`, `set_clipboard`, `send_chat`, `open_local_screen`, `close_local_screen`, `menu_info`, `menu_slots`, `menu_carried`, `menu_data`, `menu_offers`, `client_message_next`, `boss_bar`, `sidebar_line`, `menu_item_details`, `menu_item_enchantments`, `menu_item_text`, `recipes_revision`, `recipes`, `recipe_ingredient`, `server_address`, `sign_editor`, `book_editor`.\n")
     b.push_str("7. **`marrow.Gpu`** *(`.Render`, Client)*: `camera_pose`, `set_fov`, `set_camera`, `mesh_register`, `mesh_draw_instanced`, `line_draw`, `beam_draw`, `particles_draw`, `lod_upsert`, `lod_remove`, `lod_set_visible`, `lod_clear`, `memory_info`.\n")
     b.push_str("8. **`marrow.WorldRead`** *(`.WorldRead`, Common)*: `get_block`, `is_loaded`, `raycast`, `raycast_shapes`, `light_at`, `biome_at`, `redstone_get`, `player_pos(player_id)`, `player_dim(player_id)`, `entity_query_box`, `block_changes`, `block_acks` (Client), `appearance_epoch` (Client), `block_appearance` (Client), `biome_tints` (Client), `player_item_details`, `player_item_enchantments`, `player_item_text`, `senses`, `world_info`, `world_identity`, `dimension_name`, `dimension_list`, `sign_text`, `entity_uuid`, `entity_custom_name`, `entity_item`, `entity_item_details`.\n")
-    b.push_str("9. **`marrow.WorldWrite`** *(`.WorldWrite`)*: `set_block`, `fill_box`, `spawn_entity`, `entity_set_velocity`, `apply_damage`, `play_sound`, `drop_item`, `storage_transfer`, `mark_section_dirty`, `act`.\n")
+    b.push_str("9. **`marrow.WorldWrite`** *(`.WorldWrite`)*: `set_block`, `fill_box`, `spawn_entity`, `player_set_move`, `entity_set_velocity` (non-player entities only), `apply_damage`, `play_sound`, `drop_item`, `storage_transfer`, `mark_section_dirty`, `act`.\n")
     b.push_str("10. **`marrow.Save`** *(`.Save`, Common)*: `save_blob`, `load_blob`, `mark_dirty`, `cfg_get`, `cfg_set`.\n")
     b.push_str("11. **`marrow.Data`** *(`.WorldRead`, `.Assets`, `.Gen`, or `.Machine`)*: `tag_has`, `recipe_count`, `find_def_id`, `canonical_hash`, `read_clot_section`, `registry_ids`.\n")
     b.push_str("12. **`marrow.InputWrite`** *(`.InputWrite`, Client)*: `action_set_held`, `action_click`, `turn_view`, `respawn`, `leave_bed`, `sign_set_line`, `sign_done`, `book_set_page`, `book_done` (drives vanilla `KeyMapping`s, local player turn, death/sleeping screen buttons, and vanilla sign/book editors; never provided to `.Server` hooks).\n")
@@ -2181,7 +2395,9 @@ pub fn skill_markdown() -> str {
     b.push_str("    id: \"ping\"\n")
     b.push_str("    name: \"Ping\"\n")
     b.push_str("    version: \"0.1.0\"\n")
-    b.push_str("    sdk: \"^0.3.1\"\n")
+    b.push_str("    sdk: \"^")
+    b.push_str(wire.MARROW_VERSION)
+    b.push_str("\"\n")
     b.push_str("    side: .Client\n")
     b.push_str("    mc: [\"26.4.1\"]\n")
     b.push_str("    caps: [.Input, .Hud]\n")
@@ -2217,15 +2433,25 @@ pub fn skill_markdown() -> str {
     b.push_str("- List declarative `marrow.blood` in `package.blood` `unloaded: [...]` (workspace-relative inside a workspace, `\"marrow.blood\"` standalone).\n")
     b.push_str("- Always pass an isolated `--db <dir>` when running `blood` concurrently.\n")
     b.push_str("\n")
-    b.push_str("## 4. Fast Dev & Verification Loop\n")
+    b.push_str("## 4. Key Hooks, Movement, Live Reload & Sandbox\n")
+    b.push_str("\n")
+    b.push_str("- **Player movement:** use `WorldWrite.player_set_move(player_id, flags, fly_speed, walk_mult, step_h, vx, vy, vz) -> bool` with `MOVE_SET_THRUST`, `MOVE_ADD_IMPULSE`, `MOVE_NO_FALL_DAMAGE`, `MOVE_ALLOW_FLIGHT`, `MOVE_FLYING`, `MOVE_UPDATE_FLIGHT`. Do **not** call `entity_set_velocity` on players (the host rejects players; it is for non-player entities only).\n")
+    b.push_str("- **Client commands:** subscribe `.ClientCommand` (Client-only, requires `.Input`) and define `pub fn on_client_command()`. Read text (no leading `/`) via `marrow.Core.command_text()` or `marrow.current_command_event()`; call `marrow.Core.cancel_event()` to keep it local. Server commands use `.CommandExec` (`on_command_exec`).\n")
+    b.push_str("- **Shape raycast:** `WorldRead.raycast_shapes(dim, origin, dir, max_dist, flags) -> Option<BlockHit>` with `RAYCAST_COLLISION` (`0`), `RAYCAST_OUTLINE` (`1`), and `RAYCAST_HIT_FLUIDS` (`2`).\n")
+    b.push_str("- **3D beams:** `Gpu.beam_draw(segments: [BeamSegment], additive: bool)` inside `.WorldRenderInstanced` (`on_world_render_instanced`), using camera-relative `rel_start`/`rel_end`, `width`, `glow_or_dash`, `rgba_start`, `rgba_end`, and `uv_flags`.\n")
+    b.push_str("- **Live reload & `std.hot`:** each `--cdylib` owns a private `std.hot` table and reload resets the slot's state handle; never pass raw `std.hot` handles or pointers across reloads. Anchor resident state with `marrow.state_claim<T>` / `state_release` / `state_drop` (always release before returning; drop in `on_shutdown`). To keep state across reloads, set `keeps_state: true` in `marrow.blood` and implement `pub fn on_state_save() -> Vec<u8>` and `pub fn on_state_load(raw: [u8])` with a versioned byte format.\n")
+    b.push_str("- **Sandbox cap allowlist (`--sandbox`):** allowed by default (`CAP_WORKBENCH_DEFAULT_MASK`): `.Render`, `.WorldRead`, `.WorldWrite`, `.Input`, `.Hud`, `.Assets`, `.Net`, `.Gen`, `.Machine`, `.Save`, `.Audio`. Opt-in via `--allow-input-write`: `.InputWrite`, `.MenuWrite`. Always denied: `.Host` (`marrow.Admin`), `.Mic`, `.Files`, and OS host caps `.Fs`, `.NetRaw`, `.Process`.\n")
+    b.push_str("- **Sandbox source rules:** `package.blood` permits only `name`, `caps: []`, optional `test_caps: []`, `unloaded`, and pure SDK `Dep { name, caps: [] }` (no `.Git`/`.Path`, `toolchain`, `ffi`, `c_sources`, `allow_ffi`, `link_libs`, `grants`, `trust`, `src`, or raw strings). `.blood` files forbid `union`, `extern`, `@export`, `@c_fn`, `@intrinsic`, `std.Unsafe`, `std.rt`, `std.ffi`, `std.os.Libc`, and `std.sys`.\n")
+    b.push_str("\n")
+    b.push_str("## 5. Fast Dev & Verification Loop\n")
     b.push_str("\n")
     b.push_str("```sh\n")
-    b.push_str("marrow new ping [--ui|--gpu|--world]    # scaffold package.blood, marrow.blood, lib.blood, tests.blood\n")
-    b.push_str("marrow check [root]                     # verify DAG, mod manifest, hook caps & unwired hooks\n")
+    b.push_str("marrow new ping [--empty|--ui|--gpu|--world] # scaffold a mod (--empty: minimal 1-file sandboxed lib.blood)\n")
+    b.push_str("marrow check [root] [--sandbox]         # verify DAG, manifest, hook caps & strict sandbox policy\n")
     b.push_str("marrow test ping                        # check hook caps + < 10 ms SimHost unit test (isolated --db)\n")
-    b.push_str("marrow build ping [--dev|--release]     # compile the mod library alone\n")
+    b.push_str("marrow build ping [--dev|--release]     # compile the mod library alone (host caps denied by default)\n")
     b.push_str("marrow dev ping --game-dir <mc>         # watch *.blood, rebuild, reload the mod in the live game\n")
-    b.push_str("marrow fuse ./mods -o pack.clot         # Kahn topo + BLAKE3-256 .clot + lockfile + dispatch codegen\n")
+    b.push_str("marrow fuse ./mods -o pack.clot [--sandbox] # topo solve + BLAKE3 .clot (--sandbox: offline, 60s/10s caps)\n")
     b.push_str("marrow inspect pack.clot [--json]       # mmap + verify BLAKE3 + print sections and mods\n")
     b.push_str("marrow bench --mods 200 --json          # native fuse + mmap + 10k-node SoA + trigram benchmark\n")
     b.push_str("marrow audit-legacy ./mods [--json]     # pure-Blood ZIP Central Directory JAR tax audit\n")
@@ -2236,7 +2462,7 @@ pub fn skill_markdown() -> str {
     b.push_str("marrow tree [mods-dir] [--json]         # resolved topological mod dependency tree\n")
     b.push_str("```\n")
     b.push_str("\n")
-    b.push_str("## 5. Zero-Focus-Stealing Drive & MCP\n")
+    b.push_str("## 6. Zero-Focus-Stealing Drive & MCP\n")
     b.push_str("\n")
     b.push_str("A running `--agent` instance writes `<game-dir>/.marrow/control.json` (`port`, 256-bit `token`, loopback `127.0.0.1` only).\n")
     b.push_str("All actions use a virtual cursor/clock; the OS cursor is never warped and window focus is never stolen.\n")
@@ -2373,6 +2599,19 @@ test "cli_skill_markdown_no_em_dash_and_sdk_v2" {
     assert !sk.contains("set_pack")
     assert !sk.contains("marrow.Sim.")
     assert !sk.contains("42")
+    assert sk.contains("sdk: \"^${wire.MARROW_VERSION}\"")
+    assert !sk.contains("sdk: \"^0.3.1\"")
+    assert sk.contains("WorldWrite.player_set_move")
+    assert sk.contains("entity_set_velocity")
+    assert sk.contains("on_client_command")
+    assert sk.contains("WorldRead.raycast_shapes")
+    assert sk.contains("Gpu.beam_draw")
+    assert sk.contains("std.hot")
+    assert sk.contains("on_state_save")
+    assert sk.contains("CAP_WORKBENCH_DEFAULT_MASK")
+    assert sk.contains("--sandbox")
+    assert sk.contains("--empty")
+    assert std.text.count(sk, "\n") < 160u64
 }
 
 test "cli_new_cmd_writes_unloaded_and_strict_wiring" {

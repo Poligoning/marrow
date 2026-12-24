@@ -85,6 +85,28 @@ test "capability bits and helpers" {
     assert CAP_PROCESS == 0x0004_0000u64
     assert CAP_HOST_MASK == 0x0007_0000u64
     assert (CAP_FS | CAP_NET_RAW | CAP_PROCESS) == CAP_HOST_MASK
+    assert CAP_REMOTE_DENY_MASK == 0x0007_0200u64
+    assert CAP_REMOTE_DENY_MASK == (CAP_HOST | CAP_HOST_MASK)
+    assert CAP_SENSITIVE_MASK == 0x0000_CE00u64
+    assert CAP_SENSITIVE_MASK == (CAP_HOST | CAP_INPUT_WRITE | CAP_MENU_WRITE | CAP_MIC | CAP_FILES)
+    assert CAP_WORKBENCH_DEFAULT_MASK == 0x0000_31FFu64
+    assert (CAP_WORKBENCH_DEFAULT_MASK & CAP_REMOTE_DENY_MASK) == 0u64
+    assert (CAP_WORKBENCH_DEFAULT_MASK & CAP_SENSITIVE_MASK) == 0u64
+    assert (CAP_WORKBENCH_DEFAULT_MASK | CAP_SENSITIVE_MASK) == CAP_ENGINE_MASK
+    assert (CAP_WORKBENCH_DEFAULT_MASK & (CAP_HOST | CAP_MIC | CAP_FILES | CAP_INPUT_WRITE | CAP_MENU_WRITE)) == 0u64
+    assert caps_to_svc_mask(CAP_WORKBENCH_DEFAULT_MASK) == 0x27EFu64
+    assert has_remote_denied_caps(CAP_HOST)
+    assert has_remote_denied_caps(CAP_FS)
+    assert has_remote_denied_caps(CAP_NET_RAW)
+    assert has_remote_denied_caps(CAP_PROCESS)
+    assert !has_remote_denied_caps(CAP_WORKBENCH_DEFAULT_MASK)
+    assert !has_remote_denied_caps(CAP_MIC | CAP_FILES | CAP_INPUT_WRITE | CAP_MENU_WRITE)
+    assert has_sensitive_caps(CAP_HOST)
+    assert has_sensitive_caps(CAP_INPUT_WRITE)
+    assert has_sensitive_caps(CAP_MENU_WRITE)
+    assert has_sensitive_caps(CAP_MIC)
+    assert has_sensitive_caps(CAP_FILES)
+    assert !has_sensitive_caps(CAP_WORKBENCH_DEFAULT_MASK)
 
     assert cap_from_name("Render") == .Some(CAP_RENDER)
     assert cap_from_name(".Render") == .Some(CAP_RENDER)
@@ -969,14 +991,16 @@ test "marrow archive validator accepts source archives and rejects binaries and 
     assert MARROW_ARCHIVE_MAGIC == "MRWPKG01"
     let good_manifest: str = "Library {\n    id: \"math_extra\"\n    version: \"0.3.0\"\n    license: \"MIT\"\n    exports: [\"math_extra.Vec\"]\n}\n"
 
-    // Valid source + asset archive (both Stored and DEFLATE).
+    // Valid source-only code archive (both Stored and DEFLATE).
     let w_stored: zip.ZipWriter = zip.ZipWriter.new()
     w_stored.add_file("marrow.blood", good_manifest, false)?
     w_stored.add_file("package.blood", "Package { name: \"math_extra\", caps: [] }\n", false)?
     w_stored.add_file("lib.blood", "namespace math_extra\n", false)?
+    w_stored.add_file("import.bcfg", "id = math_extra\n", false)?
     w_stored.add_file("LICENSE", "MIT", false)?
-    w_stored.add_file("assets/sound.ogg", "OggS", false)?
-    w_stored.add_file("data/foo.json", "{}", false)?
+    w_stored.add_file("LICENSE-MIT", "MIT", false)?
+    w_stored.add_file("NOTICE", "notice", false)?
+    w_stored.add_file("README.md", "# math_extra\n", false)?
     w_stored.add_file("docs/lib.so.txt", "note", false)?
     w_stored.add_file("src/console.blood", "namespace c\n", false)?
     let raw_stored: Vec<u8> = w_stored.finish()
@@ -1501,11 +1525,11 @@ test "marrow archive validator rejects collisions LFH desync ratio bombs and spe
     assert patch_all_bytes(mut z_ci, "src/b.txt", "src/A.TXT") == 2u64
     assert archive_err_of(z_ci.view_of()) == .Some(ManifestError.Syntax { line: 0u32 })
 
-    // File/directory parent collision rejected.
+    // File/directory parent collision rejected (using allowlisted names so collision is what fails).
     let w_col: zip.ZipWriter = zip.ZipWriter.new()
     w_col.add_file("marrow.blood", good_man, false)?
-    w_col.add_file("foo", "1", false)?
-    w_col.add_file("foo/bar.txt", "2", false)?
+    w_col.add_file("LICENSE", "1", false)?
+    w_col.add_file("LICENSE/bar.txt", "2", false)?
     let z_col: Vec<u8> = w_col.finish()
     assert archive_err_of(z_col.view_of()) == .Some(ManifestError.Syntax { line: 0u32 })
 
@@ -1542,7 +1566,7 @@ test "marrow archive validator rejects collisions LFH desync ratio bombs and spe
     z_meth[c_hdr_m + 10u64] = 99u8
     assert archive_err_of(z_meth.view_of()) == .Some(ManifestError.Syntax { line: 0u32 })
 
-    // Expansion ratio > 100:1 on non-manifest DEFLATE entry rejected.
+    // Expansion ratio > 25:1 on non-manifest DEFLATE entry rejected.
     let z_ratio: Vec<u8> = build_zip_with_extra(good_man, "src/safe.txt", "ok", true)?
     let l_hdr_r: u64 = find_first_bytes(z_ratio, "src/safe.txt")? - 30u64
     let c_hdr_r: u64 = find_second_bytes(z_ratio, "src/safe.txt")? - 46u64
@@ -2316,4 +2340,283 @@ test "has_jobs parses, round-trips, rejects bad values, and wires BMOD_OP_JOB" {
     assert tramp.contains("uint32_t mbmod_job_cancelled(uint64_t cancel_ptr)")
     assert tramp.contains("void mbmod_job_set_progress(uint64_t progress_ptr, uint32_t done, uint32_t total)")
     assert tramp.contains("uint64_t mbmod_job_alloc_out(uint64_t alloc_fn, uint64_t len)")
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_allowlist_probe(code_ok: [u8], code_bad: [u8], asset_ok: [u8], asset_bad: [u8]) -> u64 {
+    let acc: u64 = 0u64
+    if is_allowed_marrow_entry_path(code_ok) { acc += 1u64 }
+    if !is_allowed_marrow_entry_path(code_bad) { acc += 2u64 }
+    if is_allowed_asset_entry_path(asset_ok) { acc += 4u64 }
+    if !is_allowed_asset_entry_path(asset_bad) { acc += 8u64 }
+    acc
+}
+
+test "archive strict allowlists and ratio and overlap checks" {
+    assert MAX_ARCHIVE_RATIO == 25u32
+    assert zero_alloc_allowlist_probe(
+        "src/lib.blood",
+        "c/shim.c",
+        "assets/mekanism/models/block/pipe.obj",
+        "evil.obj",
+    ) == 15u64
+
+    let good_man: str = "Mod { id: \"ok\", version: \"1.0.0\" }\n"
+
+    // .marrow rejects C/native sources, scripts, object files, archives, workspace/build.blood, and assets.
+    let bad_code: [str; 26] = [
+        "c/shim.c",
+        "c/shim.h",
+        "c/shim.m",
+        "c/shim.cpp",
+        "c/entry.s",
+        "c/entry.asm",
+        "c/shim.o",
+        "c/shim.obj",
+        "c/libx.a",
+        "c/x.lib",
+        "c/x.bc",
+        "c/x.ll",
+        "pack.clot",
+        "mod.bmod",
+        "run.sh",
+        "run.bat",
+        "run.cmd",
+        "run.ps1",
+        "run.py",
+        "workspace.blood",
+        "sub/workspace.blood",
+        "build.blood",
+        "LICENSE.sh",
+        "sub/import.bcfg",
+        "assets/sound.ogg",
+        "data/foo.json",
+    ]
+    let ci: u64 = 0u64
+    while ci < bad_code.len() {
+        assert !is_allowed_marrow_entry_path(bad_code[ci])
+        let zb: Vec<u8> = build_zip_with_extra(good_man, bad_code[ci], "x", false)?
+        assert archive_err_of(zb.view_of()) == .Some(ManifestError.Syntax { line: 0u32 })
+        ci += 1u64
+    }
+    assert !is_allowed_marrow_entry_path(".git/config")
+    assert !is_allowed_marrow_entry_path(".blood/store")
+    assert !is_allowed_marrow_entry_path("build/out.blood")
+    assert !is_allowed_marrow_entry_path("dist/out.blood")
+    assert !is_allowed_marrow_entry_path("target/out.blood")
+    assert !is_allowed_marrow_entry_path(".blood")
+    assert is_allowed_marrow_entry_path("THIRD_PARTY_LICENSES.md")
+    assert is_allowed_marrow_entry_path("ATTRIBUTION.txt")
+    assert is_allowed_marrow_entry_path("COPYING")
+
+    // .marrow accepts a small <= 4 KiB entry above 25:1 when total <= 4 KiB, rejects > 4 KiB at 30:1.
+    let small_zeros: Vec<u8> = Vec.filled<u8>(2048u64, 'a')
+    let z_small: Vec<u8> = build_zip_with_extra(good_man, "docs/small.txt", small_zeros.view_of(), true)?
+    assert (try validate_marrow_archive(z_small.view_of())).is_ok()
+
+    let big_zeros: Vec<u8> = Vec.filled<u8>(65536u64, 'a')
+    let z_bomb: Vec<u8> = build_zip_with_extra(good_man, "docs/bomb.txt", big_zeros.view_of(), true)?
+    assert archive_err_of(z_bomb.view_of()) == .Some(ManifestError.Syntax { line: 0u32 })
+
+    // Overlapping local-file-header spans rejected (two CD entries pointing to same LFH).
+    let w_ov: zip.ZipWriter = zip.ZipWriter.new()
+    w_ov.add_file("marrow.blood", good_man, false)?
+    w_ov.add_file("a.blood", "namespace a\n", false)?
+    w_ov.add_file("b.blood", "namespace b\n", false)?
+    let z_ov: Vec<u8> = w_ov.finish()
+    let cd_a: u64 = find_second_bytes(z_ov, "a.blood")? - 46u64
+    let cd_b: u64 = find_second_bytes(z_ov, "b.blood")? - 46u64
+    let off_a: u32 = wire.get_u32_le(z_ov.view_of(), cd_a + 42u64)
+    // Point b.blood's LFH offset inside a.blood's span (also fails LFH parity/overlap).
+    write_bytes_at(mut z_ov, cd_b + 42u64, [
+        (off_a & 0xFFu32).to_u8(),
+        ((off_a >> 8u32) & 0xFFu32).to_u8(),
+        ((off_a >> 16u32) & 0xFFu32).to_u8(),
+        ((off_a >> 24u32) & 0xFFu32).to_u8(),
+    ])
+    assert archive_err_of(z_ov.view_of()) == .Some(ManifestError.Syntax { line: 0u32 })
+
+    // True nested-LFH overlap: embed a valid stored LFH for b.blood inside a.blood's payload.
+    let w_inner: zip.ZipWriter = zip.ZipWriter.new()
+    w_inner.add_file("b.blood", "ok", false)?
+    let inner_zip: Vec<u8> = w_inner.finish()
+    let inner_lfh_len: u64 = 30u64 + 7u64 + 2u64
+    let inner_lfh: [u8] = inner_zip.view_of()[0u64..inner_lfh_len]
+    let w_nest: zip.ZipWriter = zip.ZipWriter.new()
+    w_nest.add_file("marrow.blood", good_man, false)?
+    w_nest.add_file("a.blood", inner_lfh, false)?
+    w_nest.add_file("b.blood", "ok", false)?
+    let z_nest: Vec<u8> = w_nest.finish()
+    let n_lfh_a: u64 = find_first_bytes(z_nest, "a.blood")? - 30u64
+    let embedded_b_off: u32 = (n_lfh_a + 30u64 + 7u64).to_u32()
+    // Find b.blood in Central Directory (after embedded LFH and real LFH -> search from end of a.blood's CD).
+    let n_cd_a: u64 = find_second_bytes(z_nest, "a.blood")? - 46u64
+    let n_cd_b: u64 = n_cd_a + 46u64 + 7u64
+    assert wire.get_u32_le(z_nest.view_of(), n_cd_b) == 0x0201_4B50u32
+    write_bytes_at(mut z_nest, n_cd_b + 42u64, [
+        (embedded_b_off & 0xFFu32).to_u8(),
+        ((embedded_b_off >> 8u32) & 0xFFu32).to_u8(),
+        ((embedded_b_off >> 16u32) & 0xFFu32).to_u8(),
+        ((embedded_b_off >> 24u32) & 0xFFu32).to_u8(),
+    ])
+    assert archive_err_of(z_nest.view_of()) == .Some(ManifestError.Syntax { line: 0u32 })
+
+    // Valid assets .zip archive (covers all flagship extensions + shaders + notices).
+    let wa: zip.ZipWriter = zip.ZipWriter.new()
+    wa.add_file("assets/demo/textures/item/a.png", "PNG", false)?
+    wa.add_file("assets/demo/textures/item/a.png.mcmeta", "{}", false)?
+    wa.add_file("assets/demo/models/block/pipe.obj", "v 0 0 0\n", false)?
+    wa.add_file("assets/demo/models/block/pipe.mtl", "newmtl m\n", false)?
+    wa.add_file("assets/demo/sounds/pop.ogg", "OggS", false)?
+    wa.add_file("assets/demo/shaders/core/fx.vsh", "void main(){}\n", false)?
+    wa.add_file("assets/demo/shaders/core/fx.fsh", "void main(){}\n", false)?
+    wa.add_file("assets/demo/shaders/include/u.glsl", "// u\n", false)?
+    wa.add_file("assets/demo/lang/en_us.lang", "a=b\n", false)?
+    wa.add_file("assets/demo/THIRD_PARTY_LICENSES.md", "MIT\n", false)?
+    wa.add_file("data/demo/recipe/a.json", "{}", false)?
+    wa.add_file("LICENSE", "MIT\n", false)?
+    wa.add_file("NOTICE.txt", "ok\n", false)?
+    let raw_assets: Vec<u8> = wa.finish()
+    assert validate_assets_archive(raw_assets.view_of())? == 13u64
+
+    // Empty assets zip passes with 0 files; prepended polyglot empty zip fails.
+    let empty_a: Vec<u8> = zip.ZipWriter.new().finish()
+    assert validate_assets_archive(empty_a.view_of())? == 0u64
+    let poly_a: Vec<u8> = Vec.with_capacity<u8>(empty_a.len() + 2u64)
+    poly_a.push('M')
+    poly_a.push('Z')
+    let ei: u64 = 0u64
+    while ei < empty_a.len() {
+        poly_a.push(empty_a[ei])
+        ei += 1u64
+    }
+    assert (try validate_assets_archive(poly_a.view_of())).is_err()
+
+    // Assets .zip rejects code, scripts, binaries, dotfiles, and stray .obj outside assets/<ns>/models/.
+    let bad_assets: [str; 12] = [
+        "lib.blood",
+        "assets/demo/evil.blood",
+        "assets/demo/run.sh",
+        "assets/demo/run.bat",
+        "assets/demo/shim.c",
+        "assets/demo/payload.dll",
+        "assets/demo/Main.class",
+        "assets/demo/pack.clot",
+        "assets/demo/.DS_Store",
+        "evil.obj",
+        "data/demo/evil.obj",
+        "assets/demo/textures/evil.mtl",
+    ]
+    let ai: u64 = 0u64
+    while ai < bad_assets.len() {
+        let wb: zip.ZipWriter = zip.ZipWriter.new()
+        wb.add_file(bad_assets[ai], "x", false)?
+        assert (try validate_assets_archive(wb.finish().view_of())).is_err()
+        ai += 1u64
+    }
+
+    // Assets .zip rejects a single-entry ZIP bomb (> 25:1 total) and a symlink entry.
+    let w_abomb: zip.ZipWriter = zip.ZipWriter.new()
+    w_abomb.add_file("data/demo/bomb.json", big_zeros.view_of(), true)?
+    assert (try validate_assets_archive(w_abomb.finish().view_of())).is_err()
+
+    let w_asym: zip.ZipWriter = zip.ZipWriter.new()
+    w_asym.add_file("assets/demo/link.json", "{}", false)?
+    let z_asym: Vec<u8> = w_asym.finish()
+    assert patch_all_bytes(mut z_asym, [0x00u8, 0x00u8, 0xA4u8, 0x81u8], [0x00u8, 0x00u8, 0xFFu8, 0xA1u8]) >= 1u64
+    assert (try validate_assets_archive(z_asym.view_of())).is_err()
+
+    // Assets .zip allows a <= 256 KiB entry at ~35:1 when whole-archive ratio stays <= 25:1,
+    // and rejects a > 50:1 small entry or > 25:1 entry above 256 KiB even with padding.
+    let pad: Vec<u8> = Vec.filled<u8>(20000u64, 'p')
+    let w_35: zip.ZipWriter = zip.ZipWriter.new()
+    w_35.add_file("assets/demo/pad.png", pad.view_of(), false)?
+    w_35.add_file("assets/demo/flat.png", Vec.filled<u8>(1000u64, 'q').view_of(), true)?
+    let z_35: Vec<u8> = w_35.finish()
+    let l35: u64 = find_first_bytes(z_35, "assets/demo/flat.png")? - 30u64
+    let c35: u64 = find_second_bytes(z_35, "assets/demo/flat.png")? - 46u64
+    // Patch declared uncomp_size past 50:1 (and above 4 KiB) to verify the hard small-entry cap.
+    let comp35: u32 = wire.get_u32_le(z_35.view_of(), c35 + 20u64)
+    let over50: u32 = if comp35 * 60u32 > 5000u32 { comp35 * 60u32 } else { 10000u32 }
+    write_bytes_at(mut z_35, l35 + 22u64, [
+        (over50 & 0xFFu32).to_u8(),
+        ((over50 >> 8u32) & 0xFFu32).to_u8(),
+        ((over50 >> 16u32) & 0xFFu32).to_u8(),
+        ((over50 >> 24u32) & 0xFFu32).to_u8(),
+    ])
+    write_bytes_at(mut z_35, c35 + 24u64, [
+        (over50 & 0xFFu32).to_u8(),
+        ((over50 >> 8u32) & 0xFFu32).to_u8(),
+        ((over50 >> 16u32) & 0xFFu32).to_u8(),
+        ((over50 >> 24u32) & 0xFFu32).to_u8(),
+    ])
+    assert (try validate_assets_archive(z_35.view_of())).is_err()
+
+    // Incompressible 300-byte payload deflated -> comp ~ 300, patched uncomp = comp * 35 (~10.5 KB, <= 256 KiB, <= 50:1) passes with 20 KB pad.
+    let noisy: Vec<u8> = Vec.with_capacity<u8>(300u64)
+    let st_rng: u64 = 0x1234_5678_9ABC_DEF0u64
+    let ni: u64 = 0u64
+    while ni < 300u64 {
+        st_rng = st_rng ^ (st_rng << 13u32)
+        st_rng = st_rng ^ (st_rng >> 7u32)
+        st_rng = st_rng ^ (st_rng << 17u32)
+        noisy.push((st_rng & 0xFFu64).to_u8())
+        ni += 1u64
+    }
+    let w_ok35: zip.ZipWriter = zip.ZipWriter.new()
+    w_ok35.add_file("assets/demo/pad.png", pad.view_of(), false)?
+    w_ok35.add_file("assets/demo/solar.png", noisy.view_of(), true)?
+    let z_ok35: Vec<u8> = w_ok35.finish()
+    let lo35: u64 = find_first_bytes(z_ok35, "assets/demo/solar.png")? - 30u64
+    let co35: u64 = find_second_bytes(z_ok35, "assets/demo/solar.png")? - 46u64
+    let csz: u32 = wire.get_u32_le(z_ok35.view_of(), co35 + 20u64)
+    let usz35: u32 = csz * 35u32
+    assert usz35 > 4096u32 && usz35 <= 262_144u32
+    write_bytes_at(mut z_ok35, lo35 + 22u64, [
+        (usz35 & 0xFFu32).to_u8(),
+        ((usz35 >> 8u32) & 0xFFu32).to_u8(),
+        ((usz35 >> 16u32) & 0xFFu32).to_u8(),
+        ((usz35 >> 24u32) & 0xFFu32).to_u8(),
+    ])
+    write_bytes_at(mut z_ok35, co35 + 24u64, [
+        (usz35 & 0xFFu32).to_u8(),
+        ((usz35 >> 8u32) & 0xFFu32).to_u8(),
+        ((usz35 >> 16u32) & 0xFFu32).to_u8(),
+        ((usz35 >> 24u32) & 0xFFu32).to_u8(),
+    ])
+    assert validate_assets_archive(z_ok35.view_of())? == 2u64
+
+    // Same 35:1 ratio above 256 KiB (10 KiB compressed -> 350 KiB) is rejected even with 100 KiB pad.
+    let big_noisy: Vec<u8> = Vec.with_capacity<u8>(10240u64)
+    let bni: u64 = 0u64
+    while bni < 10240u64 {
+        st_rng = st_rng ^ (st_rng << 13u32)
+        st_rng = st_rng ^ (st_rng >> 7u32)
+        st_rng = st_rng ^ (st_rng << 17u32)
+        big_noisy.push((st_rng & 0xFFu64).to_u8())
+        bni += 1u64
+    }
+    let big_pad: Vec<u8> = Vec.filled<u8>(100_000u64, 'p')
+    let w_big35: zip.ZipWriter = zip.ZipWriter.new()
+    w_big35.add_file("assets/demo/pad.png", big_pad.view_of(), false)?
+    w_big35.add_file("assets/demo/huge.png", big_noisy.view_of(), true)?
+    let z_big35: Vec<u8> = w_big35.finish()
+    let lb35: u64 = find_first_bytes(z_big35, "assets/demo/huge.png")? - 30u64
+    let cb35: u64 = find_second_bytes(z_big35, "assets/demo/huge.png")? - 46u64
+    let bcsz: u32 = wire.get_u32_le(z_big35.view_of(), cb35 + 20u64)
+    let busz35: u32 = bcsz * 35u32
+    assert busz35 > 262_144u32
+    write_bytes_at(mut z_big35, lb35 + 22u64, [
+        (busz35 & 0xFFu32).to_u8(),
+        ((busz35 >> 8u32) & 0xFFu32).to_u8(),
+        ((busz35 >> 16u32) & 0xFFu32).to_u8(),
+        ((busz35 >> 24u32) & 0xFFu32).to_u8(),
+    ])
+    write_bytes_at(mut z_big35, cb35 + 24u64, [
+        (busz35 & 0xFFu32).to_u8(),
+        ((busz35 >> 8u32) & 0xFFu32).to_u8(),
+        ((busz35 >> 16u32) & 0xFFu32).to_u8(),
+        ((busz35 >> 24u32) & 0xFFu32).to_u8(),
+    ])
+    assert (try validate_assets_archive(z_big35.view_of())).is_err()
 }

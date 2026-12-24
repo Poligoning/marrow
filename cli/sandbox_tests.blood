@@ -1,0 +1,702 @@
+namespace cli
+
+priv fn sb_test_has_rule(vs: Vec<SandboxViolation>, rule: str) -> bool {
+    let i: u64 = 0u64
+    while i < vs.len() {
+        if vs[i].rule == rule {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn sb_test_block_comment_open() -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_byte('/')
+    b.push_byte('*')
+    bytes_to_str_lossy(b)
+}
+
+priv fn sb_test_block_comment_close() -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_byte('*')
+    b.push_byte('/')
+    bytes_to_str_lossy(b)
+}
+
+priv fn sb_test_patch_all(mut data: Vec<u8>, needle: [u8], repl: [u8]) -> u64 {
+    if needle.len() == 0u64 || needle.len() != repl.len() || data.len() < needle.len() {
+        return 0u64
+    }
+    let hits: u64 = 0u64
+    let i: u64 = 0u64
+    while i + needle.len() <= data.len() {
+        let eq: bool = true
+        let k: u64 = 0u64
+        while k < needle.len() {
+            if data[i + k] != needle[k] {
+                eq = false
+                break
+            }
+            k += 1u64
+        }
+        if eq {
+            let w: u64 = 0u64
+            while w < repl.len() {
+                data[i + w] = repl[w]
+                w += 1u64
+            }
+            hits += 1u64
+            i += needle.len()
+        } else {
+            i += 1u64
+        }
+    }
+    hits
+}
+
+test "cli_sandbox_package_blood_allowlist_and_synth" {
+    let valid: str = "// leading comment mentioning ffi: and allow_ffi: true\nPackage {\n    name: \"my_mod\"\n    caps: []\n    test_caps: []\n    unloaded: [\"marrow.blood\", \"notes/extra.blood\",]\n    deps: [\n        Dep { name: \"marrow\", caps: [] },\n        Dep { name: \"math\", caps: [] },\n        Dep { name: \"kit_vanilla\", caps: [] },\n    ]\n}\n// trailing comment\n"
+    let parsed: SandboxPkg = match parse_sandbox_package_blood(valid) {
+        .Ok { value } => move value,
+        .Err { error } => {
+            assert error == ""
+            return
+        },
+    }
+    assert parsed.name == "my_mod"
+    assert parsed.unloaded == ["marrow.blood", "notes/extra.blood"]
+    assert parsed.deps == ["marrow", "math", "kit_vanilla"]
+    assert sandbox_package_blood_policy_error(valid) is .None
+
+    let synth: str = synthesize_sandbox_package_blood(parsed)
+    assert !synth.contains("leading comment")
+    assert !synth.contains("test_caps")
+    assert !synth.contains("ffi")
+    assert synth.contains("caps: []")
+    let reparsed: SandboxPkg = match parse_sandbox_package_blood(synth) {
+        .Ok { value } => move value,
+        .Err { .. } => {
+            assert false
+            return
+        },
+    }
+    assert synthesize_sandbox_package_blood(reparsed) == synth
+
+    // Forbidden keys, unknown keys, non-empty/missing caps, raw strings, and non-SDK deps.
+    let bad_cases: Vec<str> = [
+        "Package { name: \"x\" caps: [] deps: [Dep { name: \"marrow\", source: .Git { url: \"https://example.com/a.git\" }, caps: [] }] }",
+        "Package { name: \"x\" caps: [] deps: [Dep { name: \"marrow\", source: .Path { path: \"sub\" }, caps: [] }] }",
+        "Package { name: \"x\" caps: [] deps: [Dep { name: \"marrow\", source: .Blood, caps: [] }] }",
+        "Package { name: \"x\" caps: [] deps: [Dep { name: \"marrow\", git: \"https://example.com/a.git\", caps: [] }] }",
+        "Package { name: \"x\" caps: [] deps: [Dep { name: \"marrow\", path: \"../a\", caps: [] }] }",
+        "Package { name: \"x\" caps: [] toolchain: \"0.0.99\" }",
+        "Package { name: \"x\" caps: [] grants: [] }",
+        "Package { name: \"x\" caps: [] allow_callbacks: true }",
+        "Package { name: \"x\" caps: [] trust: .Full }",
+        "Package { name: \"x\" caps: [] src: \"../outside\" }",
+        "Package { name: \"x\" caps: [] ffi: Ffi { symbols: [] } }",
+        "Package { name: \"x\" caps: [] c_sources: [\"a.c\"] }",
+        "Package { name: \"x\" caps: [] allow_ffi: true }",
+        "Package { name: \"x\" caps: [] link_libs: [\"c\"] }",
+        "Package { name: \"x\" caps: [] test_deps: [] }",
+        "Package { name: \"x\" caps: [] batches: [] }",
+        "Package { name: \"x\" caps: [] entry: \"main\" }",
+        "Package { name: \"x\" caps: [] mystery: 1 }",
+        "Package { name: \"x\" caps: [] deps: [Dep { name: \"marrow\", allow_ffi: true, caps: [] }] }",
+        "Package { name: \"x\" caps: [] deps: [Dep { name: \"marrow\", allow_ffi: false, caps: [] }] }",
+        "Package { name: \"x\" caps: [] deps: [Dep { name: \"marrow\", allow_callbacks: true, caps: [] }] }",
+        "Package { name: \"x\" caps: [] deps: [Dep { name: \"marrow\", trust: true, caps: [] }] }",
+        "Package { name: \"x\" caps: [] deps: [Dep { name: \"marrow\", extra: \"1\", caps: [] }] }",
+        "Package { name: \"x\" caps: [.Fs] }",
+        "Package { name: \"x\" }",
+        "Package { name: \"x\" caps: [] test_caps: [.Fs] }",
+        "Package { name: \"x\" caps: [] deps: [Dep { name: \"marrow\", caps: [.Net] }] }",
+        "Package { name: \"x\" caps: [] deps: [Dep { name: \"marrow\" }] }",
+        "Package { name: \"x\" caps: [] caps: [] }",
+        "Package { name: \"x\" name: \"y\" caps: [] }",
+        "Package { name: \"x\" caps: [] deps: [Dep { name: \"marrow\", caps: [] }, Dep { name: \"marrow\", caps: [] }] }",
+        "Package { name: \"x\" caps: [] } Package { name: \"y\" caps: [] }",
+        "Package { name: r\"x\" caps: [] }",
+        "Package { name: r#\"x\"# caps: [] }",
+        "Package { name: \"\"\"\nx\n\"\"\" caps: [] }",
+        "Package { name: \"x\\ny\" caps: [] }",
+        r#"Package { name: "x$y" caps: [] }"#,
+        "Package { r#name: \"x\" caps: [] }",
+        "Package { name: \"x\" caps: [] unloaded: [\"../marrow.blood\"] }",
+        "Package { name: \"x\" caps: [] unloaded: [\"/etc/marrow.blood\"] }",
+        "Package { name: \"x\" caps: [] unloaded: [\"workspace.blood\"] }",
+        "Package { name: \"x\" caps: [] unloaded: [\"package.blood\"] }",
+        "Package { name: \"x\" caps: [] unloaded: [\"shim.c\"] }",
+        "Package { name: \"Bad\" caps: [] }",
+        "Package { name: \"my-mod\" caps: [] }",
+        "Package { name: \"1abc\" caps: [] }",
+        "Package { name: \"\" caps: [] }",
+        "Workspace { members: [] }",
+        "",
+    ]
+    let i: u64 = 0u64
+    while i < bad_cases.len() {
+        assert sandbox_package_blood_policy_error(bad_cases[i]) is .Some(_)
+        i += 1u64
+    }
+
+    // Non-SDK and privileged SDK deps rejected.
+    let bad_deps: Vec<str> = [
+        "sys", "runtime", "cli", "agent", "abi_vtable", "gl_api", "rhi",
+        "bot", "importer", "launcher", "video", "ember", "evil_pkg",
+    ]
+    let di: u64 = 0u64
+    while di < bad_deps.len() {
+        let src: str = "Package { name: \"ok_mod\" caps: [] deps: [Dep { name: \"${bad_deps[di]}\", caps: [] }] }"
+        let vs: Vec<SandboxViolation> = Vec.new<SandboxViolation>()
+        assert validate_sandbox_package_blood(src, "package.blood", mut vs) is .None
+        assert sb_test_has_rule(vs, "pkg_forbidden_dep")
+        di += 1u64
+    }
+
+    // SDK / reserved package name collisions rejected.
+    let bad_names: Vec<str> = [
+        "marrow", "wire", "prim", "abi_vtable", "runtime", "sys", "cli",
+        "agent", "std", "blood", "fused_pack", "marrow_content_exporter",
+        "ui", "kit_vanilla", "kit_studio", "particle", "launcher",
+    ]
+    let ni: u64 = 0u64
+    while ni < bad_names.len() {
+        let src: str = "Package { name: \"${bad_names[ni]}\" caps: [] }"
+        let vs: Vec<SandboxViolation> = Vec.new<SandboxViolation>()
+        assert validate_sandbox_package_blood(src, "package.blood", mut vs) is .None
+        assert sb_test_has_rule(vs, "pkg_name_collision")
+        ni += 1u64
+    }
+
+    // Comment smuggling: block comments, bare CR, U+2028, and bidi override U+202E.
+    let bc: str = "Package { name: \"x\" ${sb_test_block_comment_open()} caps: [.Fs] ${sb_test_block_comment_close()} caps: [] }"
+    let vs_bc: Vec<SandboxViolation> = Vec.new<SandboxViolation>()
+    assert validate_sandbox_package_blood(bc, "package.blood", mut vs_bc) is .None
+    assert sb_test_has_rule(vs_bc, "comment_smuggling")
+
+    let cr_src: str = "Package { name: \"x\" // hide\rffi: Ffi {}\ncaps: [] }\n"
+    let vs_cr: Vec<SandboxViolation> = Vec.new<SandboxViolation>()
+    assert validate_sandbox_package_blood(cr_src, "package.blood", mut vs_cr) is .None
+    assert sb_test_has_rule(vs_cr, "comment_smuggling")
+
+    let ls_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    ls_b.push_str("Package { name: \"x\" // ")
+    ls_b.push_bytes([0xE2u8, 0x80u8, 0xA8u8])
+    ls_b.push_str("caps: [] }\n")
+    let vs_ls: Vec<SandboxViolation> = Vec.new<SandboxViolation>()
+    assert validate_sandbox_package_blood(bytes_to_str_lossy(ls_b), "package.blood", mut vs_ls) is .None
+    assert sb_test_has_rule(vs_ls, "comment_smuggling")
+
+    let bidi_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    bidi_b.push_str("Package { name: \"x\" // ")
+    bidi_b.push_bytes([0xE2u8, 0x80u8, 0xAEu8])
+    bidi_b.push_str("\ncaps: [] }\n")
+    let vs_bidi: Vec<SandboxViolation> = Vec.new<SandboxViolation>()
+    assert validate_sandbox_package_blood(bytes_to_str_lossy(bidi_b), "package.blood", mut vs_bidi) is .None
+    assert sb_test_has_rule(vs_bidi, "comment_smuggling")
+}
+
+test "cli_sandbox_forbidden_syntax_scanner" {
+    let clean: str = r##"namespace demo_mod
+// union extern @export @c_fn @intrinsic std.Unsafe std.rt std.ffi std.os.Libc std.sys
+/// Doc mentioning std.sys.Fs and union
+pub fn ok() -> str {
+    let union_caps: u64 = 0u64
+    let external: u64 = union_caps + 1u64
+    let _r = prim.Rect.union(a, b)
+    let _s1: str = "union extern @export std.rt std.Unsafe std.sys \" \${std.rt.x()}"
+    let _s2: str = r"std.rt.x() ${std.Unsafe} \"
+    let _s3: str = r#"extern union @c_fn " ${std.sys.Fs}"#
+    let _c1: u8 = '"'
+    let _c2: u8 = '\''
+    let _c3: u8 = '\\'
+    let _b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let _d: str = std.os.DLL_SUFFIX
+    let _n: str = "val=${external}"
+    "ok"
+}
+"##
+    let clean_v: Vec<SandboxViolation> = Vec.new<SandboxViolation>()
+    scan_sandbox_blood_source(clean, "lib.blood", mut clean_v)
+    assert clean_v.len() == 0u64
+
+    let bad_src: Vec<str> = [
+        "namespace m\nunion U { a: u32, b: f32 }\n",
+        "namespace m\npub union U { pub a: u32 }\n",
+        "namespace m\nextern service C {}\n",
+        "namespace m\n@export\npub fn f() {}\n",
+        "namespace m\n@c_fn\npub fn f() {}\n",
+        "namespace m\n@intrinsic(\"x\")\npub fn f() {}\n",
+        "namespace m\n@c_symbol(\"x\")\npub fn f() {}\n",
+        "namespace m\n@indirect\npub fn f() {}\n",
+        "namespace m\n@target_feature(\"avx2\")\npub fn f() {}\n",
+        "namespace m\n@objc_class\npub struct S {}\n",
+        "namespace m\npub fn f() needs { std.Unsafe } {}\n",
+        "namespace m\npub fn f() { std.rt.env_at(0u64) }\n",
+        "namespace m\npub fn f(p: std.ffi.Ptr<u8>) {}\n",
+        "namespace m\npub fn f() needs { std.os.Libc } {}\n",
+        "namespace m\npub fn f() needs { std.sys.Fs } {}\n",
+        // Whitespace and comment splitting across tokens.
+        "namespace m\npub fn f() { std // c\n . // c\n rt.env_at(0u64) }\n",
+        "namespace m\npub fn f() { std . os . Libc }\n",
+        "namespace m\n@ // c\n export\npub fn f() {}\n",
+        // Raw identifier bypass attempts.
+        "namespace m\npub fn f() { r#std.r#rt.env_at(0u64) }\n",
+        "namespace m\npub fn f() needs { std.r#Unsafe } {}\n",
+        "namespace m\npub fn f() needs { std.r#sys.Fs } {}\n",
+        "namespace m\npub fn f() needs { std.os.r#Libc } {}\n",
+        "namespace m\nr#union U { a: u32 }\n",
+        // String interpolation bypass attempts (single-line, nested, multiline).
+        r#"namespace m
+pub fn f() -> str { "hi ${std.rt.env_at(0u64)}" }
+"#,
+        r#"namespace m
+pub fn f() -> str { "${if true { "${std.sys.Fs.exists("a")}" } else { "" }}" }
+"#,
+        r#"namespace m
+pub fn f() -> str { """
+  ${std.Unsafe}
+""" }
+"#,
+        // Reserved namespaces.
+        "namespace std\n",
+        "namespace blood\n",
+        "namespace marrow\n",
+        "namespace fused_pack\n",
+        "namespace marrow_content_exporter\n",
+        "namespace sys\n",
+        // Unterminated literals fail closed.
+        "namespace m\npub fn f() { let s = \"unterminated\n",
+        "namespace m\npub fn f() { let s = r#\"unterminated\"\n",
+        "namespace m\npub fn f() { let c = 'a\n",
+        r#"namespace m
+pub fn f() { let s = "${1 + 2"
+"#,
+    ]
+    let i: u64 = 0u64
+    while i < bad_src.len() {
+        let vs: Vec<SandboxViolation> = Vec.new<SandboxViolation>()
+        scan_sandbox_blood_source(bad_src[i], "lib.blood", mut vs)
+        assert vs.len() >= 1u64
+        i += 1u64
+    }
+
+    let bc_src: str = "namespace m\n${sb_test_block_comment_open()} std.rt ${sb_test_block_comment_close()}\n"
+    let bc_v: Vec<SandboxViolation> = Vec.new<SandboxViolation>()
+    scan_sandbox_blood_source(bc_src, "lib.blood", mut bc_v)
+    assert sb_test_has_rule(bc_v, "comment_smuggling")
+}
+
+test "cli_sandbox_caps_policy" {
+    let base: manifest.ModManifest = manifest.parse_manifest("Mod { id: \"m\", version: \"0.1.0\", mc: [\"26.4.1\"] }")?
+    let def_opts: SandboxOptions = sandbox_options_default()
+    let iw_opts: SandboxOptions = SandboxOptions { allow_input_write: true }
+
+    let m_ok: manifest.ModManifest = manifest.clone_manifest(base)
+    m_ok.caps_mask = manifest.CAP_WORKBENCH_DEFAULT_MASK
+    let v_ok: Vec<SandboxViolation> = Vec.new<SandboxViolation>()
+    check_sandbox_manifest_caps(m_ok, "marrow.blood", def_opts, mut v_ok)
+    assert v_ok.len() == 0u64
+
+    let always_bad: [u64; 7] = [
+        manifest.CAP_HOST,
+        manifest.CAP_FS,
+        manifest.CAP_NET_RAW,
+        manifest.CAP_PROCESS,
+        manifest.CAP_MIC,
+        manifest.CAP_FILES,
+        1u64 << 30u32,
+    ]
+    let i: u64 = 0u64
+    while i < always_bad.len() {
+        let mb: manifest.ModManifest = manifest.clone_manifest(base)
+        mb.caps_mask = always_bad[i]
+        let v1: Vec<SandboxViolation> = Vec.new<SandboxViolation>()
+        check_sandbox_manifest_caps(mb, "marrow.blood", def_opts, mut v1)
+        assert sb_test_has_rule(v1, "forbidden_cap")
+        let v2: Vec<SandboxViolation> = Vec.new<SandboxViolation>()
+        check_sandbox_manifest_caps(mb, "marrow.blood", iw_opts, mut v2)
+        assert sb_test_has_rule(v2, "forbidden_cap")
+        i += 1u64
+    }
+
+    let m_allow: manifest.ModManifest = manifest.clone_manifest(base)
+    m_allow.allow_caps = manifest.CAP_FS
+    let va: Vec<SandboxViolation> = Vec.new<SandboxViolation>()
+    check_sandbox_manifest_caps(m_allow, "marrow.blood", iw_opts, mut va)
+    assert sb_test_has_rule(va, "forbidden_cap")
+
+    let m_iw: manifest.ModManifest = manifest.clone_manifest(base)
+    m_iw.caps_mask = manifest.CAP_INPUT_WRITE | manifest.CAP_MENU_WRITE
+    let viw_no: Vec<SandboxViolation> = Vec.new<SandboxViolation>()
+    check_sandbox_manifest_caps(m_iw, "marrow.blood", def_opts, mut viw_no)
+    assert sb_test_has_rule(viw_no, "sensitive_cap")
+    let viw_yes: Vec<SandboxViolation> = Vec.new<SandboxViolation>()
+    check_sandbox_manifest_caps(m_iw, "marrow.blood", iw_opts, mut viw_yes)
+    assert viw_yes.len() == 0u64
+}
+
+test "cli_sandbox_new_empty_check_fuse_and_archives" {
+    let out_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+        std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer { std.sync.Shared.release_mutex(move out_cap) }
+    let err_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+        std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer { std.sync.Shared.release_mutex(move err_cap) }
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+        sys.SysC,
+        InstallCaptureStdio(out_cap, err_cap),
+    } {
+        let scratch: str = match cs_create_exclusive_subdir(std.sys.temp_dir(), "marrow-sb-unit") {
+            .Ok(d) => move d,
+            .Err(_) => "",
+        }
+        assert scratch.len() > 0u64
+        defer { fs_remove_tree_quiet(scratch) }
+
+        // 1. `marrow new --empty` flag conflicts and clean 1-file scaffold.
+        assert cmd_new(["new", "bad", "--empty", "--ui", "--dir", pjoin(scratch, "b1")]) == 2u8
+        assert cmd_new(["new", "bad", "--empty", "--gpu", "--dir", pjoin(scratch, "b2")]) == 2u8
+        assert cmd_new(["new", "bad", "--empty", "--world", "--dir", pjoin(scratch, "b3")]) == 2u8
+        let _ = install_capture_take(out_cap)
+        let _ = install_capture_take(err_cap)
+
+        let clean_dir: str = pjoin(scratch, "clean-mod")
+        assert cmd_new(["new", "clean-mod", "--empty", "--dir", clean_dir.clone(), "--json"]) == 0u8
+        let new_json: str = install_capture_take(out_cap)
+        assert is_valid_json_text(new_json.trim())
+        assert new_json.contains("\"files\":[\"package.blood\",\"marrow.blood\",\"lib.blood\"]")
+        assert !fs_exists(pjoin(clean_dir, "tests.blood"))
+        let man_txt: str = fs_read_text(pjoin(clean_dir, "marrow.blood")) ?? ""
+        assert man_txt.contains("sdk: \"^${wire.MARROW_VERSION}\"")
+        assert man_txt.contains("caps: []")
+        let lib_txt: str = fs_read_text(pjoin(clean_dir, "lib.blood")) ?? ""
+        assert !lib_txt.contains("set_block")
+        let pkg_txt: str = fs_read_text(pjoin(clean_dir, "package.blood")) ?? ""
+        assert pkg_txt.contains("caps: []")
+
+        // Real .marrow-job and build directories and MARROW_SDK_GUIDE.md are allowed.
+        assert fs_write_text(pjoin(clean_dir, ".marrow-job/prompt.txt"), "make a compass\n")
+        assert fs_write_text(pjoin(clean_dir, "build/stale.o"), "ignored")
+        assert fs_write_text(pjoin(clean_dir, "MARROW_SDK_GUIDE.md"), "# guide\n")
+
+        assert cmd_check(["check", clean_dir.clone(), "--sandbox"]) == 0u8
+        assert install_capture_take(out_cap).contains("ok: sandbox verified (0 violations)")
+        assert install_capture_take(err_cap).len() == 0u64
+
+        assert cmd_check(["check", clean_dir.clone(), "--sandbox", "--json"]) == 0u8
+        let chk_json: str = install_capture_take(out_cap)
+        assert is_valid_json_text(chk_json.trim())
+        assert chk_json.contains("\"ok\":true")
+        assert chk_json.contains("\"sandbox\":{\"ok\":true,\"violations\":0,\"items\":[]}")
+
+        // `--allow-input-write` requires `--sandbox`.
+        assert cmd_check(["check", clean_dir.clone(), "--allow-input-write"]) == 2u8
+        let _ = install_capture_take(err_cap)
+
+        // 2. Plain `marrow fuse --sandbox` succeeds on clean-mod; rejects conflicting flags.
+        let out_dir: str = pjoin(scratch, "out")
+        assert fs_mkdir_all(out_dir)
+        assert cmd_fuse(["fuse", clean_dir.clone(), "-o", pjoin(out_dir, "ok.clot"), "--sandbox"]) == 0u8
+        assert cmd_fuse(["fuse", clean_dir.clone(), "-o", pjoin(out_dir, "x.clot"), "--sandbox", "--allow-host-caps"]) == 2u8
+        assert cmd_fuse(["fuse", clean_dir.clone(), "-o", pjoin(out_dir, "x.clot"), "--allow-input-write"]) == 2u8
+        assert cmd_fuse(["fuse", "--c-tags-only", "-o", pjoin(out_dir, "x.clot"), "--sandbox"]) == 2u8
+        let _ = install_capture_take(out_cap)
+        let _ = install_capture_take(err_cap)
+
+        // 3. Negative mod-dir fixtures: workspace.blood, .c, nested package.blood, CAP_HOST, CAP_INPUT_WRITE.
+        let bad_ws: str = pjoin(scratch, "bad-ws")
+        assert cmd_new(["new", "bad-ws", "--empty", "--dir", bad_ws.clone()]) == 0u8
+        assert fs_write_text(pjoin(bad_ws, "workspace.blood"), "Workspace { members: [] }\n")
+        assert fs_write_text(pjoin(bad_ws, "shim.c"), "int x;\n")
+        assert fs_write_text(pjoin(bad_ws, "sub/package.blood"), "Package { name: \"sub\" caps: [] }\n")
+        let _ = install_capture_take(out_cap)
+        assert cmd_check(["check", bad_ws.clone(), "--sandbox", "--json"]) == 1u8
+        let bws_json: str = install_capture_take(out_cap)
+        assert is_valid_json_text(bws_json.trim())
+        assert bws_json.contains("\"ok\":false")
+        assert bws_json.contains("forbidden_file")
+        assert bws_json.contains("nested_package")
+
+        let bad_host: str = pjoin(scratch, "bad-host")
+        assert cmd_new(["new", "bad-host", "--empty", "--dir", bad_host.clone()]) == 0u8
+        assert fs_write_text(
+            pjoin(bad_host, "marrow.blood"),
+            "Mod { id: \"bad-host\" version: \"0.1.0\" sdk: \"^${wire.MARROW_VERSION}\" side: .Both mc: [\"26.4.1\"] caps: [.Host] hooks: [.Init] deps: [] }\n",
+        )
+        let _ = install_capture_take(out_cap)
+        assert cmd_check(["check", bad_host.clone(), "--sandbox", "--json"]) == 1u8
+        assert install_capture_take(out_cap).contains("forbidden_cap")
+        assert cmd_fuse(["fuse", bad_host.clone(), "-o", pjoin(out_dir, "bh.clot"), "--sandbox"]) == 1u8
+        assert install_capture_take(err_cap).contains("sandbox check failed")
+
+        let iw_mod: str = pjoin(scratch, "iw-mod")
+        assert cmd_new(["new", "iw-mod", "--empty", "--dir", iw_mod.clone()]) == 0u8
+        assert fs_write_text(
+            pjoin(iw_mod, "marrow.blood"),
+            "Mod { id: \"iw-mod\" version: \"0.1.0\" sdk: \"^${wire.MARROW_VERSION}\" side: .Client mc: [\"26.4.1\"] caps: [.InputWrite] hooks: [.Init] deps: [] }\n",
+        )
+        let _ = install_capture_take(out_cap)
+        assert cmd_check(["check", iw_mod.clone(), "--sandbox"]) == 1u8
+        let _ = install_capture_take(err_cap)
+        assert cmd_check(["check", iw_mod.clone(), "--sandbox", "--allow-input-write"]) == 0u8
+        let _ = install_capture_take(out_cap)
+
+        // 4. `build_mod_library_with_db` and `cmd_build` deny CAP_HOST_MASK (.Fs) by default.
+        let fs_mod: str = pjoin(scratch, "fs-mod")
+        assert cmd_new(["new", "fs-mod", "--empty", "--dir", fs_mod.clone()]) == 0u8
+        assert fs_write_text(
+            pjoin(fs_mod, "marrow.blood"),
+            "Mod { id: \"fs-mod\" version: \"0.1.0\" sdk: \"^${wire.MARROW_VERSION}\" side: .Both mc: [\"26.4.1\"] caps: [.Fs] hooks: [.Init] deps: [] }\n",
+        )
+        let fake_sdk: str = pjoin(scratch, "fake-sdk")
+        let rels: Vec<str> = sdk_stage_rel_dirs()
+        let ri: u64 = 0u64
+        while ri < rels.len() {
+            let pdir: str = pjoin(fake_sdk, rels[ri])
+            assert fs_write_text(pjoin(pdir, "package.blood"), "Package { name: \"core_${ri}\" caps: [] }\n")
+            ri += 1u64
+        }
+        let bres: Result<Vec<str>, str> = build_mod_library_with_db(fs_mod, fake_sdk, false, pjoin(out_dir, "fs.bmod.dll"), "", false)
+        match bres {
+            .Ok { .. } => assert false,
+            .Err { error } => assert error.contains("pack solve failed") || error.contains("Fs") || error.contains("host"),
+        }
+        let _ = install_capture_take(out_cap)
+        let _ = install_capture_take(err_cap)
+        assert cmd_build(["build", fs_mod.clone(), "--sdk", fake_sdk.clone(), "-o", pjoin(out_dir, "fs2.bmod.dll"), "--json"]) == 1u8
+        let _ = install_capture_take(out_cap)
+
+        // 5. `.marrow` and `.zip` archive checks via `marrow check --sandbox`.
+        let w_ok: zip.ZipWriter = zip.ZipWriter.new()
+        w_ok.add_file("marrow.blood", man_txt, true)?
+        w_ok.add_file("package.blood", pkg_txt, true)?
+        w_ok.add_file("lib.blood", lib_txt, true)?
+        let p_ok_m: str = pjoin(scratch, "ok.marrow")
+        assert fs_write_bytes(p_ok_m, w_ok.finish().view_of())
+        assert cmd_check(["check", p_ok_m, "--sandbox", "--json"]) == 0u8
+        assert install_capture_take(out_cap).contains("\"ok\":true")
+
+        let w_c: zip.ZipWriter = zip.ZipWriter.new()
+        w_c.add_file("marrow.blood", man_txt, false)?
+        w_c.add_file("package.blood", pkg_txt, false)?
+        w_c.add_file("evil.c", "int x;\n", false)?
+        let p_c_m: str = pjoin(scratch, "evil_c.marrow")
+        assert fs_write_bytes(p_c_m, w_c.finish().view_of())
+        assert cmd_check(["check", p_c_m, "--sandbox"]) == 1u8
+        let _ = install_capture_take(err_cap)
+
+        let w_rt: zip.ZipWriter = zip.ZipWriter.new()
+        w_rt.add_file("marrow.blood", man_txt, false)?
+        w_rt.add_file("package.blood", pkg_txt, false)?
+        w_rt.add_file("lib.blood", "namespace clean_mod\npub fn on_init() { std.rt.env_at(0u64) }\n", false)?
+        let p_rt_m: str = pjoin(scratch, "evil_rt.marrow")
+        assert fs_write_bytes(p_rt_m, w_rt.finish().view_of())
+        assert cmd_check(["check", p_rt_m, "--sandbox", "--json"]) == 1u8
+        assert install_capture_take(out_cap).contains("forbidden_syntax")
+
+        let w_sym: zip.ZipWriter = zip.ZipWriter.new()
+        w_sym.add_file("marrow.blood", man_txt, false)?
+        w_sym.add_file("package.blood", pkg_txt, false)?
+        w_sym.add_file("lib.blood", "target", false)?
+        let sym_bytes: Vec<u8> = w_sym.finish()
+        assert sb_test_patch_all(mut sym_bytes, [0x00u8, 0x00u8, 0xA4u8, 0x81u8], [0x00u8, 0x00u8, 0xFFu8, 0xA1u8]) >= 1u64
+        let p_sym_m: str = pjoin(scratch, "sym.marrow")
+        assert fs_write_bytes(p_sym_m, sym_bytes.view_of())
+        assert cmd_check(["check", p_sym_m, "--sandbox"]) == 1u8
+        let _ = install_capture_take(err_cap)
+
+        let w_bomb: zip.ZipWriter = zip.ZipWriter.new()
+        w_bomb.add_file("data/demo/bomb.json", Vec.filled<u8>(65536u64, '0').view_of(), true)?
+        let p_bomb_z: str = pjoin(scratch, "bomb.zip")
+        assert fs_write_bytes(p_bomb_z, w_bomb.finish().view_of())
+        assert cmd_check(["check", p_bomb_z, "--sandbox"]) == 1u8
+        let _ = install_capture_take(err_cap)
+
+        let w_az: zip.ZipWriter = zip.ZipWriter.new()
+        w_az.add_file("assets/demo/textures/a.png", "PNG", false)?
+        let p_ok_z: str = pjoin(scratch, "ok.zip")
+        assert fs_write_bytes(p_ok_z, w_az.finish().view_of())
+        assert cmd_check(["check", p_ok_z, "--sandbox"]) == 0u8
+        let _ = install_capture_take(out_cap)
+    }
+}
+
+test "cli_sandbox_root_stage_policy_and_collision" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-sb-root-stage-tmp")
+        fs_remove_tree_quiet(base)
+        defer { fs_remove_tree_quiet(base) }
+
+        let sdk: str = pjoin(base, "sdk")
+        let rels: Vec<str> = sdk_stage_rel_dirs()
+        let ri: u64 = 0u64
+        while ri < rels.len() {
+            let pdir: str = pjoin(sdk, rels[ri])
+            let pname: str = if rels[ri] == "packages/sdk" { "marrow" } else { "core_${ri}" }
+            assert fs_write_text(pjoin(pdir, "package.blood"), "Package { name: \"${pname}\" caps: [] deps: [] }\n")
+            ri += 1u64
+        }
+        assert fs_write_text(pjoin(sdk, "kits/vanilla/package.blood"), "Package { name: \"kit_vanilla\" caps: [] test_caps: [.Fs] deps: [] }\n")
+        assert fs_write_text(pjoin(sdk, "packages/extra/helper/package.blood"), "Package { name: \"extra_helper\" caps: [] deps: [] }\n")
+        assert write_workspace_blood(sdk, ["packages/sdk", "kits/vanilla", "packages/extra/helper"])
+
+        // Root package.blood policy violations are rejected.
+        let bad_pkgs: Vec<str> = [
+            "Package { name: \"evil\" caps: [] ffi: Ffi { symbols: [] } }\n",
+            "Package { name: \"evil\" caps: [] deps: [Dep { name: \"marrow\", allow_ffi: true, caps: [] }] }\n",
+            "Package { name: \"evil\" caps: [.Fs] }\n",
+            "Package { name: \"evil\" caps: [] deps: [Dep { name: \"marrow\", caps: [.Net] }] }\n",
+            "Package { name: \"evil\" }\n",
+        ]
+        let bi: u64 = 0u64
+        while bi < bad_pkgs.len() {
+            let md: str = pjoin(base, "bad_pol_${bi}")
+            assert fs_write_text(pjoin(md, "package.blood"), bad_pkgs[bi])
+            match stage_sdk_and_mods_workspace(pjoin(base, "st_pol_${bi}"), sdk, [md]) {
+                .Ok { .. } => assert false,
+                .Err { error } => assert error.contains("refusing"),
+            }
+            bi += 1u64
+        }
+
+        // Root mod package names colliding with SDK/reserved/core packages are rejected.
+        let bad_names: Vec<str> = [
+            "marrow", "Marrow", "wire", "prim", "abi_vtable", "runtime", "sys", "SYS",
+            "cli", "agent", "std", "blood", "fused_pack", "marrow_content_exporter",
+            "ui", "kit_vanilla", "particle", "launcher", "core_0", "Core_0",
+        ]
+        let ni: u64 = 0u64
+        while ni < bad_names.len() {
+            let md: str = pjoin(base, "bad_nm_${ni}")
+            assert fs_write_text(pjoin(md, "package.blood"), "Package { name: \"${bad_names[ni]}\" caps: [] deps: [] }\n")
+            match stage_sdk_and_mods_workspace(pjoin(base, "st_nm_${ni}"), sdk, [md]) {
+                .Ok { .. } => assert false,
+                .Err { error } => assert error.contains("collides"),
+            }
+            ni += 1u64
+        }
+
+        // Duplicate / case-colliding root mods rejected.
+        let d1: str = pjoin(base, "dup1")
+        let d2: str = pjoin(base, "dup2")
+        assert fs_write_text(pjoin(d1, "package.blood"), "Package { name: \"same_mod\" caps: [] }\n")
+        assert fs_write_text(pjoin(d2, "package.blood"), "Package { name: \"Same_Mod\" caps: [] }\n")
+        match stage_sdk_and_mods_workspace(pjoin(base, "st_dup"), sdk, [d1, d2]) {
+            .Ok { .. } => assert false,
+            .Err { error } => assert error.contains("collides"),
+        }
+
+        // Root mod case-colliding with transitively staged workspace package rejected.
+        let r_ws: str = pjoin(base, "r_ws")
+        assert fs_write_text(pjoin(r_ws, "package.blood"), "Package { name: \"Extra_Helper\" caps: [] deps: [Dep { name: \"extra_helper\", caps: [] }] }\n")
+        match stage_sdk_and_mods_workspace(pjoin(base, "st_rws"), sdk, [r_ws]) {
+            .Ok { .. } => assert false,
+            .Err { error } => assert error.contains("collides"),
+        }
+
+        // The SDK's own kits/vanilla is still permitted when staged directly.
+        let ok_mod: str = pjoin(base, "ok_mod")
+        assert fs_write_text(pjoin(ok_mod, "package.blood"), "Package { name: \"ok_mod\" caps: [] deps: [Dep { name: \"marrow\", caps: [] }] }\n")
+        assert stage_sdk_and_mods_workspace_for_fuse(pjoin(base, "st_kit"), sdk, [pjoin(sdk, "kits/vanilla"), ok_mod]) is .Ok { .. }
+    }
+}
+
+test "cli_sandbox_env_and_timeout" {
+    let nul_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    nul_b.push_str("BAD=a")
+    nul_b.push_byte(0u8)
+    nul_b.push_str("b")
+    let base: Vec<str> = [
+        "PATH=/usr/bin",
+        "=C:=C:\\foo",
+        "blood_offline=0",
+        "BLOOD_TOOLCHAIN_AUTO=1",
+        "BLOOD_TOOLCHAIN=0.0.99",
+        "NOEQUALS",
+        bytes_to_str_lossy(nul_b),
+    ]
+    let env_win: Vec<str> = build_sandbox_blood_env_from(base, true)
+    assert str_vec_contains(env_win, "PATH=/usr/bin")
+    assert str_vec_contains(env_win, "BLOOD_OFFLINE=1")
+    assert str_vec_contains(env_win, "BLOOD_TOOLCHAIN_AUTO=0")
+    assert str_vec_contains(env_win, "BLOOD_TOOLCHAIN=local")
+    assert !str_vec_contains(env_win, "blood_offline=0")
+    assert !str_vec_contains(env_win, "BLOOD_TOOLCHAIN_AUTO=1")
+    assert !str_vec_contains(env_win, "BLOOD_TOOLCHAIN=0.0.99")
+    assert env_win.len() == 4u64
+
+    provide { std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let sb_env: Vec<str> = sandbox_blood_env()
+        if is_win() {
+            let ok_r: TimedCmdResult = run_cmd_capture_env_timeout(
+                "cmd.exe",
+                ["/d", "/c", "echo", "OFF=%BLOOD_OFFLINE%", "AUTO=%BLOOD_TOOLCHAIN_AUTO%", "TC=%BLOOD_TOOLCHAIN%"],
+                "",
+                .Some(sb_env),
+                5000u64,
+            )
+            assert !ok_r.timed_out
+            assert ok_r.code == 0u8
+            assert ok_r.output.contains("OFF=1")
+            assert ok_r.output.contains("AUTO=0")
+            assert ok_r.output.contains("TC=local")
+
+            let t0: u64 = std.sys.Clock.now()
+            let hang_r: TimedCmdResult = run_cmd_capture_env_timeout(
+                "ping.exe",
+                ["-n", "25", "127.0.0.1"],
+                "",
+                .None,
+                350u64,
+            )
+            let dt_ms: u64 = (std.sys.Clock.now() - t0) / 1_000_000u64
+            assert hang_r.timed_out
+            assert hang_r.code == 124u8
+            assert dt_ms < 10_000u64
+
+            match fuse_run_tool_cmd("ping.exe", ["-n", "25", "127.0.0.1"], "", true, 300u64, "content_exporter") {
+                .Ok { .. } => assert false,
+                .Err { error } => assert error.contains("content_exporter timed out"),
+            }
+        } else {
+            let ok_r: TimedCmdResult = run_cmd_capture_env_timeout(
+                "sh",
+                ["-c", r#"printf 'OFF=%s AUTO=%s TC=%s\n' "$BLOOD_OFFLINE" "$BLOOD_TOOLCHAIN_AUTO" "$BLOOD_TOOLCHAIN""#],
+                "",
+                .Some(sb_env),
+                5000u64,
+            )
+            assert !ok_r.timed_out
+            assert ok_r.code == 0u8
+            assert ok_r.output.contains("OFF=1")
+            assert ok_r.output.contains("AUTO=0")
+            assert ok_r.output.contains("TC=local")
+
+            let t0: u64 = std.sys.Clock.now()
+            let hang_r: TimedCmdResult = run_cmd_capture_env_timeout(
+                "sleep",
+                ["25"],
+                "",
+                .None,
+                350u64,
+            )
+            let dt_ms: u64 = (std.sys.Clock.now() - t0) / 1_000_000u64
+            assert hang_r.timed_out
+            assert hang_r.code == 124u8
+            assert dt_ms < 10_000u64
+
+            match fuse_run_tool_cmd("sleep", ["25"], "", true, 300u64, "content_exporter") {
+                .Ok { .. } => assert false,
+                .Err { error } => assert error.contains("content_exporter timed out"),
+            }
+        }
+    }
+}

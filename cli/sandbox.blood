@@ -1,0 +1,1854 @@
+namespace cli
+
+// Strict mod sandbox gate for `marrow check --sandbox` and `marrow fuse --sandbox`.
+//
+// Defense-in-depth static gate (not a substitute for a hardware/Wasm sandbox on
+// pre-alpha Blood 0.0.22):
+//   1. Strict allowlist parser and clean synthesizer for `package.blood`.
+//   2. Capability policy check on `marrow.blood` (`CAP_REMOTE_DENY_MASK`,
+//      `CAP_WORKBENCH_DEFAULT_MASK`, and opt-in `--allow-input-write`).
+//   3. Symlink, path, and extension-allowlist walk for mod dirs and archives.
+//   4. Token-level forbidden-syntax scanner for `.blood` files (skipping `//`
+//      comments and string/char/raw-string literals while scanning `${...}`
+//      interpolations and stripping `r#` raw-identifier prefixes).
+//   5. Offline toolchain env (`BLOOD_OFFLINE=1`, `BLOOD_TOOLCHAIN_AUTO=0`,
+//      `BLOOD_TOOLCHAIN=local`) and bounded `spawn_io` timeout runner.
+
+/// Default wall-clock timeout (`60 s`) for `blood build` / `blood check` under `--sandbox`.
+pub const SANDBOX_BUILD_TIMEOUT_MS: u64 = 60_000u64
+
+/// Default wall-clock timeout (`10 s`) for `content_exporter` execution under `--sandbox`.
+pub const SANDBOX_EXPORTER_TIMEOUT_MS: u64 = 10_000u64
+
+/// Maximum combined stdout/stderr bytes retained by `run_cmd_capture_env_timeout` (`1 MiB`).
+pub const SANDBOX_MAX_CAPTURE_BYTES: u64 = 1_048_576u64
+
+priv const SANDBOX_MAX_SOURCE_BYTES: u64 = 16_777_216u64
+priv const SANDBOX_MAX_PKG_NAME_LEN: u64 = 64u64
+priv const SANDBOX_MAX_INTERP_DEPTH: u32 = 32u32
+priv const SANDBOX_MAX_DIR_DEPTH: u32 = 32u32
+priv const SANDBOX_POLL_SLICE_NS: u64 = 100_000_000u64
+priv const SANDBOX_EOF_SLEEP_MS: u64 = 20u64
+priv const SANDBOX_EXIT_DRAIN_NS: u64 = 250_000_000u64
+priv const SANDBOX_SMALL_ENTRY_READ_RATIO: u32 = 100u32
+
+/// One policy or syntax violation detected by the Marrow mod sandbox gate.
+pub struct SandboxViolation {
+    /// Stable machine-readable rule identifier (for example `"pkg_forbidden_key"`).
+    pub rule: str
+    /// Normalized forward-slash path relative to the checked mod root (or archive path).
+    pub path: str
+    /// One-based line number (`0` when the violation applies to a whole file or archive).
+    pub line: u64
+    /// Short human-readable diagnostic describing why the input was rejected.
+    pub message: str
+}
+
+/// Policy options controlling `check_mod_dir_sandbox` and `check_archive_file_sandbox`.
+@derive(Copy, Eq)
+pub struct SandboxOptions {
+    /// Permits `.InputWrite` and `.MenuWrite` (`.Host`, `.Mic`, `.Files`, and OS host caps stay denied).
+    pub allow_input_write: bool = false
+}
+
+/// Validated, allowlisted subset of a sandboxed mod's `package.blood`.
+pub struct SandboxPkg {
+    /// Validated Blood package name (`[a-z][a-z0-9_]{0,63}`, non-colliding).
+    pub name: str
+    /// Validated confined relative `.blood` paths declared in `unloaded: [...]`.
+    pub unloaded: Vec<str>
+    /// Validated unique pure-SDK dependency names declared in `deps: [...]`.
+    pub deps: Vec<str>
+}
+
+/// Result of running a subprocess with an explicit environment and wall-clock timeout.
+pub struct TimedCmdResult {
+    /// Process exit code (`124` on timeout, `127` on spawn failure).
+    pub code: u8
+    /// Merged UTF-8 lossy stdout and stderr, capped at `SANDBOX_MAX_CAPTURE_BYTES`.
+    pub output: str
+    /// `true` when the child exceeded `timeout_ms` and was aborted.
+    pub timed_out: bool
+    /// `true` when captured output exceeded `SANDBOX_MAX_CAPTURE_BYTES` and was truncated.
+    pub truncated: bool
+}
+
+/// Returns default strict `SandboxOptions` (`allow_input_write: false`).
+pub fn sandbox_options_default() -> SandboxOptions {
+    SandboxOptions { allow_input_write: false }
+}
+
+priv fn sb_push(mut out: Vec<SandboxViolation>, rule: str, path: str, line: u64, message: str) {
+    out.push(SandboxViolation {
+        rule: rule.clone()
+        path: path.clone()
+        line: line
+        message: message.clone()
+    })
+}
+
+/// Returns `true` when `name` is a pure Marrow SDK package permitted as a `Dep`
+/// inside a sandboxed mod's `package.blood`.
+///
+/// Rejects `sys` (C11 FFI shim), `abi_vtable`, `gl_api`, `rhi`, `runtime`, `cli`,
+/// `agent`, `bot`, `importer`, `launcher`, `video`, example mods, and unknown names.
+pub fn is_sandbox_allowed_sdk_dep(name: str) -> bool {
+    if name == "sys" || name == "abi_vtable" || name == "gl_api" || name == "rhi" {
+        return false
+    }
+    is_sdk_dep_name(name)
+}
+
+/// Returns `true` when `name` matches `[a-z][a-z0-9_]{0,63}`.
+pub fn is_valid_sandbox_pkg_name(name: str) -> bool {
+    let n: u64 = name.len()
+    if n == 0u64 || n > SANDBOX_MAX_PKG_NAME_LEN {
+        return false
+    }
+    let c0: u8 = name.byte(0u64)
+    if c0 < 'a' || c0 > 'z' {
+        return false
+    }
+    let i: u64 = 1u64
+    while i < n {
+        let c: u8 = name.byte(i)
+        let ok: bool = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Text hygiene (blocks NUL, control chars, bare CR, Unicode line-sep & bidi)
+// ---------------------------------------------------------------------------
+
+priv fn sb_check_text_hygiene(src: str, path: str, mut out: Vec<SandboxViolation>) -> bool {
+    let n: u64 = src.len()
+    let i: u64 = 0u64
+    let line: u64 = 1u64
+    while i < n {
+        let c: u8 = src.byte(i)
+        if c == '\n' {
+            line += 1u64
+            i += 1u64
+        } else if c == '\r' {
+            if i + 1u64 >= n || src.byte(i + 1u64) != '\n' {
+                sb_push(mut out, "comment_smuggling", path, line, "bare CR byte without following LF is not allowed")
+                return false
+            }
+            i += 1u64
+        } else if c == '\t' {
+            i += 1u64
+        } else if c < 0x20u8 || c == 0x7Fu8 {
+            sb_push(mut out, "control_char", path, line, "forbidden ASCII control byte in source")
+            return false
+        } else if c == 0xC2u8 && i + 1u64 < n && src.byte(i + 1u64) == 0x85u8 {
+            sb_push(mut out, "comment_smuggling", path, line, "forbidden Unicode line separator (U+0085)")
+            return false
+        } else if c == 0xD8u8 && i + 1u64 < n && src.byte(i + 1u64) == 0x9Cu8 {
+            sb_push(mut out, "comment_smuggling", path, line, "forbidden Unicode bidi control character (U+061C)")
+            return false
+        } else if c == 0xE2u8 && i + 2u64 < n {
+            let b1: u8 = src.byte(i + 1u64)
+            let b2: u8 = src.byte(i + 2u64)
+            if b1 == 0x80u8 && (b2 == 0xA8u8 || b2 == 0xA9u8) {
+                sb_push(mut out, "comment_smuggling", path, line, "forbidden Unicode line/paragraph separator (U+2028/U+2029)")
+                return false
+            }
+            if b1 == 0x80u8 && (b2 == 0x8Eu8 || b2 == 0x8Fu8 || (b2 >= 0xAAu8 && b2 <= 0xAEu8)) {
+                sb_push(mut out, "comment_smuggling", path, line, "forbidden Unicode bidi control character")
+                return false
+            }
+            if b1 == 0x81u8 && b2 >= 0xA6u8 && b2 <= 0xA9u8 {
+                sb_push(mut out, "comment_smuggling", path, line, "forbidden Unicode bidi isolate character")
+                return false
+            }
+            i += 1u64
+        } else {
+            i += 1u64
+        }
+    }
+    true
+}
+
+priv fn sb_is_ident_start(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+priv fn sb_is_ident_cont(c: u8) -> bool {
+    sb_is_ident_start(c) || (c >= '0' && c <= '9')
+}
+
+// ---------------------------------------------------------------------------
+// Strict `package.blood` allowlist parser & clean synthesizer
+// ---------------------------------------------------------------------------
+
+priv fn sb_pkg_skip_trivia(
+    src: str,
+    mut pos: u64,
+    mut line: u64,
+    path: str,
+    mut out: Vec<SandboxViolation>,
+) -> bool {
+    let n: u64 = src.len()
+    while pos < n {
+        let c: u8 = src.byte(pos)
+        if c == ' ' || c == '\t' || c == '\r' {
+            pos += 1u64
+        } else if c == '\n' {
+            line += 1u64
+            pos += 1u64
+        } else if c == '/' && pos + 1u64 < n && src.byte(pos + 1u64) == '/' {
+            pos += 2u64
+            while pos < n && src.byte(pos) != '\n' {
+                pos += 1u64
+            }
+        } else if c == '/' && pos + 1u64 < n && src.byte(pos + 1u64) == '*' {
+            sb_push(mut out, "comment_smuggling", path, line, "block comments are not allowed in package.blood")
+            return false
+        } else {
+            break
+        }
+    }
+    true
+}
+
+priv fn sb_pkg_read_ident(
+    src: str,
+    mut pos: u64,
+    line: u64,
+    path: str,
+    mut out: Vec<SandboxViolation>,
+) -> Option<str> {
+    let n: u64 = src.len()
+    if pos >= n {
+        return .None
+    }
+    let c0: u8 = src.byte(pos)
+    if c0 == 'r' && pos + 1u64 < n && (src.byte(pos + 1u64) == '"' || src.byte(pos + 1u64) == '#') {
+        sb_push(mut out, "pkg_raw_string", path, line, "raw strings and raw identifiers are not allowed in package.blood")
+        return .None
+    }
+    if !sb_is_ident_start(c0) {
+        sb_push(mut out, "pkg_syntax", path, line, "expected identifier in package.blood")
+        return .None
+    }
+    let start: u64 = pos
+    pos += 1u64
+    while pos < n && sb_is_ident_cont(src.byte(pos)) {
+        pos += 1u64
+    }
+    .Some(src[start..pos].clone())
+}
+
+priv fn sb_pkg_read_plain_str(
+    src: str,
+    mut pos: u64,
+    line: u64,
+    path: str,
+    mut out: Vec<SandboxViolation>,
+) -> Option<str> {
+    let n: u64 = src.len()
+    if pos >= n {
+        sb_push(mut out, "pkg_syntax", path, line, "expected string literal in package.blood")
+        return .None
+    }
+    let c0: u8 = src.byte(pos)
+    if (c0 == 'r' || c0 == 'b') && pos + 1u64 < n {
+        let c1: u8 = src.byte(pos + 1u64)
+        if c1 == '"' || c1 == '#' || (c0 == 'b' && c1 == 'r') {
+            sb_push(mut out, "pkg_raw_string", path, line, "raw and byte strings are not allowed in package.blood")
+            return .None
+        }
+    }
+    if c0 != '"' {
+        sb_push(mut out, "pkg_syntax", path, line, "expected plain double-quoted string literal in package.blood")
+        return .None
+    }
+    if pos + 2u64 < n && src.byte(pos + 1u64) == '"' && src.byte(pos + 2u64) == '"' {
+        sb_push(mut out, "pkg_raw_string", path, line, "multiline string literals are not allowed in package.blood")
+        return .None
+    }
+    pos += 1u64
+    let start: u64 = pos
+    while pos < n {
+        let c: u8 = src.byte(pos)
+        if c == '"' {
+            let val: str = src[start..pos].clone()
+            pos += 1u64
+            return .Some(move val)
+        }
+        if c == '\n' || c == '\r' {
+            sb_push(mut out, "pkg_syntax", path, line, "unterminated string literal in package.blood")
+            return .None
+        }
+        if c == '\\' {
+            sb_push(mut out, "pkg_raw_string", path, line, "backslash escapes are not allowed in sandboxed package.blood strings")
+            return .None
+        }
+        if c == '$' {
+            sb_push(mut out, "pkg_raw_string", path, line, "string interpolation is not allowed in sandboxed package.blood strings")
+            return .None
+        }
+        if c < 0x20u8 || c >= 0x7Fu8 {
+            sb_push(mut out, "pkg_syntax", path, line, "only printable ASCII is allowed in sandboxed package.blood strings")
+            return .None
+        }
+        pos += 1u64
+    }
+    sb_push(mut out, "pkg_syntax", path, line, "unterminated string literal in package.blood")
+    .None
+}
+
+priv fn sb_pkg_skip_simple_brackets(
+    src: str,
+    mut pos: u64,
+    mut line: u64,
+    path: str,
+    mut out: Vec<SandboxViolation>,
+) -> bool {
+    let n: u64 = src.len()
+    let depth: u32 = 1u32
+    while pos < n && depth > 0u32 {
+        if !sb_pkg_skip_trivia(src, mut pos, mut line, path, mut out) {
+            return false
+        }
+        if pos >= n {
+            return false
+        }
+        let c: u8 = src.byte(pos)
+        if c == '"' {
+            if sb_pkg_read_plain_str(src, mut pos, line, path, mut out) is .None {
+                return false
+            }
+        } else if c == '[' {
+            depth += 1u32
+            pos += 1u64
+        } else if c == ']' {
+            depth -= 1u32
+            pos += 1u64
+        } else if c == '{' || c == '}' {
+            return false
+        } else {
+            pos += 1u64
+        }
+    }
+    depth == 0u32
+}
+
+priv fn sb_is_explicit_forbidden_pkg_key(key: str) -> bool {
+    key == "source"
+        || key == "git"
+        || key == "path"
+        || key == "toolchain"
+        || key == "grants"
+        || key == "allow_callbacks"
+        || key == "trust"
+        || key == "src"
+        || key == "ffi"
+        || key == "c_sources"
+        || key == "allow_ffi"
+        || key == "link_libs"
+        || key == "test_deps"
+        || key == "batches"
+        || key == "entry"
+}
+
+priv fn sb_is_valid_unloaded_path(u: str) -> bool {
+    if !is_confined_rel_file_path(u) {
+        return false
+    }
+    let raw: [u8] = u
+    if !manifest.is_allowed_marrow_entry_path(raw) {
+        return false
+    }
+    let base_lo: str = prim.ascii_to_lower(pbase(u))
+    if base_lo == "package.blood" || base_lo == "workspace.blood" || base_lo == "build.blood" {
+        return false
+    }
+    prim.has_ext_ci(raw, ".blood")
+}
+
+priv fn sb_pkg_parse_empty_list(
+    src: str,
+    mut pos: u64,
+    mut line: u64,
+    rule: str,
+    field_label: str,
+    path: str,
+    mut out: Vec<SandboxViolation>,
+) -> bool {
+    let n: u64 = src.len()
+    let fline: u64 = line
+    if pos >= n || src.byte(pos) != '[' {
+        sb_push(mut out, rule, path, fline, "${field_label} must be an empty list []")
+        return false
+    }
+    pos += 1u64
+    if !sb_pkg_skip_trivia(src, mut pos, mut line, path, mut out) {
+        return false
+    }
+    if pos < n && src.byte(pos) == ']' {
+        pos += 1u64
+        return true
+    }
+    sb_push(mut out, rule, path, fline, "${field_label} must be empty ([]) in sandbox mode")
+    sb_pkg_skip_simple_brackets(src, mut pos, mut line, path, mut out)
+}
+
+priv fn sb_pkg_parse_dep(
+    src: str,
+    mut pos: u64,
+    mut line: u64,
+    path: str,
+    mut seen_deps: Vec<str>,
+    mut out: Vec<SandboxViolation>,
+) -> bool {
+    let n: u64 = src.len()
+    let head_line: u64 = line
+    let .Some(head) = sb_pkg_read_ident(src, mut pos, line, path, mut out) else {
+        return false
+    }
+    if head != "Dep" {
+        sb_push(mut out, "pkg_syntax", path, head_line, "expected 'Dep { ... }' entry in deps, got '${head}'")
+        return false
+    }
+    if !sb_pkg_skip_trivia(src, mut pos, mut line, path, mut out) {
+        return false
+    }
+    if pos >= n || src.byte(pos) != '{' {
+        sb_push(mut out, "pkg_syntax", path, line, "expected '{' after Dep")
+        return false
+    }
+    pos += 1u64
+
+    let dep_name: str = ""
+    let saw_name: bool = false
+    let saw_caps: bool = false
+    let dep_name_line: u64 = head_line
+    while pos < n {
+        if !sb_pkg_skip_trivia(src, mut pos, mut line, path, mut out) {
+            return false
+        }
+        if pos >= n {
+            sb_push(mut out, "pkg_syntax", path, line, "unterminated Dep block in package.blood")
+            return false
+        }
+        let c: u8 = src.byte(pos)
+        if c == '}' {
+            pos += 1u64
+            if !saw_name {
+                sb_push(mut out, "pkg_syntax", path, head_line, "Dep entry is missing required 'name' field")
+                return true
+            }
+            if !saw_caps {
+                sb_push(mut out, "pkg_caps", path, head_line, "Dep '${dep_name}' must explicitly declare caps: []")
+            }
+            if !is_sandbox_allowed_sdk_dep(dep_name) {
+                sb_push(mut out, "pkg_forbidden_dep", path, dep_name_line, "dependency '${dep_name}' is not in the sandboxed Marrow SDK allowlist")
+            } else if str_vec_contains(seen_deps, dep_name) {
+                sb_push(mut out, "pkg_duplicate_dep", path, dep_name_line, "duplicate dependency '${dep_name}' in package.blood")
+            } else {
+                seen_deps.push(move dep_name)
+            }
+            return true
+        }
+        if c == ',' {
+            pos += 1u64
+            continue
+        }
+        let kline: u64 = line
+        let .Some(key) = sb_pkg_read_ident(src, mut pos, line, path, mut out) else {
+            return false
+        }
+        if !sb_pkg_skip_trivia(src, mut pos, mut line, path, mut out) {
+            return false
+        }
+        if pos >= n || src.byte(pos) != ':' {
+            sb_push(mut out, "pkg_syntax", path, kline, "expected ':' after Dep field '${key}'")
+            return false
+        }
+        pos += 1u64
+        if !sb_pkg_skip_trivia(src, mut pos, mut line, path, mut out) {
+            return false
+        }
+        if key == "name" {
+            if saw_name {
+                sb_push(mut out, "pkg_duplicate_key", path, kline, "duplicate 'name' field in Dep")
+                return false
+            }
+            let .Some(val) = sb_pkg_read_plain_str(src, mut pos, line, path, mut out) else {
+                return false
+            }
+            dep_name = move val
+            dep_name_line = kline
+            saw_name = true
+        } else if key == "caps" {
+            if saw_caps {
+                sb_push(mut out, "pkg_duplicate_key", path, kline, "duplicate 'caps' field in Dep")
+                return false
+            }
+            saw_caps = true
+            if !sb_pkg_parse_empty_list(src, mut pos, mut line, "pkg_caps", "Dep caps", path, mut out) {
+                return false
+            }
+        } else if sb_is_explicit_forbidden_pkg_key(key) {
+            sb_push(mut out, "pkg_forbidden_key", path, kline, "forbidden Dep field '${key}:' in sandboxed package.blood")
+            return false
+        } else {
+            sb_push(mut out, "pkg_unknown_key", path, kline, "unknown Dep field '${key}:' in sandboxed package.blood")
+            return false
+        }
+    }
+    sb_push(mut out, "pkg_syntax", path, head_line, "unterminated Dep block in package.blood")
+    false
+}
+
+/// Strictly parses and validates a sandboxed mod's `package.blood` against the
+/// Marrow allowlist, appending every detected violation to `out`.
+///
+/// Returns `.Some(SandboxPkg)` only when zero violations were added.
+pub fn validate_sandbox_package_blood(
+    src: str,
+    path: str,
+    mut out: Vec<SandboxViolation>,
+) -> Option<SandboxPkg> {
+    let before: u64 = out.len()
+    if !sb_check_text_hygiene(src, path, mut out) {
+        return .None
+    }
+    let n: u64 = src.len()
+    let pos: u64 = 0u64
+    let line: u64 = 1u64
+    if !sb_pkg_skip_trivia(src, mut pos, mut line, path, mut out) {
+        return .None
+    }
+    if pos >= n {
+        sb_push(mut out, "pkg_syntax", path, line, "package.blood is empty; expected 'Package { ... }'")
+        return .None
+    }
+    let head_line: u64 = line
+    let .Some(head) = sb_pkg_read_ident(src, mut pos, line, path, mut out) else {
+        return .None
+    }
+    if head != "Package" {
+        sb_push(mut out, "pkg_syntax", path, head_line, "expected top-level 'Package { ... }', got '${head}'")
+        return .None
+    }
+    if !sb_pkg_skip_trivia(src, mut pos, mut line, path, mut out) {
+        return .None
+    }
+    if pos >= n || src.byte(pos) != '{' {
+        sb_push(mut out, "pkg_syntax", path, line, "expected '{' after Package")
+        return .None
+    }
+    pos += 1u64
+
+    let pkg_name: str = ""
+    let saw_name: bool = false
+    let saw_caps: bool = false
+    let saw_test_caps: bool = false
+    let saw_unloaded: bool = false
+    let saw_deps: bool = false
+    let unloaded: Vec<str> = Vec.new<str>()
+    let deps: Vec<str> = Vec.new<str>()
+    let closed: bool = false
+
+    while pos < n {
+        if !sb_pkg_skip_trivia(src, mut pos, mut line, path, mut out) {
+            return .None
+        }
+        if pos >= n {
+            break
+        }
+        let c: u8 = src.byte(pos)
+        if c == '}' {
+            pos += 1u64
+            closed = true
+            break
+        }
+        if c == ',' {
+            pos += 1u64
+            continue
+        }
+        let kline: u64 = line
+        let .Some(key) = sb_pkg_read_ident(src, mut pos, line, path, mut out) else {
+            return .None
+        }
+        if !sb_pkg_skip_trivia(src, mut pos, mut line, path, mut out) {
+            return .None
+        }
+        if pos >= n || src.byte(pos) != ':' {
+            sb_push(mut out, "pkg_syntax", path, kline, "expected ':' after field '${key}'")
+            return .None
+        }
+        pos += 1u64
+        if !sb_pkg_skip_trivia(src, mut pos, mut line, path, mut out) {
+            return .None
+        }
+
+        if key == "name" {
+            if saw_name {
+                sb_push(mut out, "pkg_duplicate_key", path, kline, "duplicate 'name' field in package.blood")
+                return .None
+            }
+            let .Some(val) = sb_pkg_read_plain_str(src, mut pos, line, path, mut out) else {
+                return .None
+            }
+            saw_name = true
+            if !is_valid_sandbox_pkg_name(val) {
+                sb_push(mut out, "pkg_name_invalid", path, kline, "package name '${val}' must match [a-z][a-z0-9_]{0,63}")
+            } else if is_sdk_or_internal_pkg_name(val) {
+                sb_push(mut out, "pkg_name_collision", path, kline, "package name '${val}' collides with a reserved or Marrow SDK package")
+            }
+            pkg_name = move val
+        } else if key == "caps" {
+            if saw_caps {
+                sb_push(mut out, "pkg_duplicate_key", path, kline, "duplicate 'caps' field in package.blood")
+                return .None
+            }
+            saw_caps = true
+            if !sb_pkg_parse_empty_list(src, mut pos, mut line, "pkg_caps", "caps", path, mut out) {
+                return .None
+            }
+        } else if key == "test_caps" {
+            if saw_test_caps {
+                sb_push(mut out, "pkg_duplicate_key", path, kline, "duplicate 'test_caps' field in package.blood")
+                return .None
+            }
+            saw_test_caps = true
+            if !sb_pkg_parse_empty_list(src, mut pos, mut line, "pkg_test_caps", "test_caps", path, mut out) {
+                return .None
+            }
+        } else if key == "unloaded" {
+            if saw_unloaded {
+                sb_push(mut out, "pkg_duplicate_key", path, kline, "duplicate 'unloaded' field in package.blood")
+                return .None
+            }
+            saw_unloaded = true
+            if pos >= n || src.byte(pos) != '[' {
+                sb_push(mut out, "pkg_syntax", path, kline, "expected '[' for unloaded list")
+                return .None
+            }
+            pos += 1u64
+            let u_closed: bool = false
+            while pos < n {
+                if !sb_pkg_skip_trivia(src, mut pos, mut line, path, mut out) {
+                    return .None
+                }
+                if pos >= n { break }
+                let uc: u8 = src.byte(pos)
+                if uc == ']' {
+                    pos += 1u64
+                    u_closed = true
+                    break
+                }
+                if uc == ',' {
+                    pos += 1u64
+                    continue
+                }
+                let uline: u64 = line
+                let .Some(uval) = sb_pkg_read_plain_str(src, mut pos, line, path, mut out) else {
+                    return .None
+                }
+                if !sb_is_valid_unloaded_path(uval) {
+                    sb_push(mut out, "pkg_unloaded_invalid", path, uline, "invalid unloaded path '${uval}' (must be a safe relative .blood path)")
+                } else if !str_vec_contains(unloaded, uval) {
+                    unloaded.push(move uval)
+                }
+            }
+            if !u_closed {
+                sb_push(mut out, "pkg_syntax", path, kline, "unterminated unloaded list in package.blood")
+                return .None
+            }
+        } else if key == "deps" {
+            if saw_deps {
+                sb_push(mut out, "pkg_duplicate_key", path, kline, "duplicate 'deps' field in package.blood")
+                return .None
+            }
+            saw_deps = true
+            if pos >= n || src.byte(pos) != '[' {
+                sb_push(mut out, "pkg_syntax", path, kline, "expected '[' for deps list")
+                return .None
+            }
+            pos += 1u64
+            let d_closed: bool = false
+            while pos < n {
+                if !sb_pkg_skip_trivia(src, mut pos, mut line, path, mut out) {
+                    return .None
+                }
+                if pos >= n { break }
+                let dc: u8 = src.byte(pos)
+                if dc == ']' {
+                    pos += 1u64
+                    d_closed = true
+                    break
+                }
+                if dc == ',' {
+                    pos += 1u64
+                    continue
+                }
+                if !sb_pkg_parse_dep(src, mut pos, mut line, path, mut deps, mut out) {
+                    return .None
+                }
+            }
+            if !d_closed {
+                sb_push(mut out, "pkg_syntax", path, kline, "unterminated deps list in package.blood")
+                return .None
+            }
+        } else if sb_is_explicit_forbidden_pkg_key(key) {
+            sb_push(mut out, "pkg_forbidden_key", path, kline, "forbidden field '${key}:' in sandboxed package.blood")
+            return .None
+        } else {
+            sb_push(mut out, "pkg_unknown_key", path, kline, "unknown field '${key}:' in sandboxed package.blood")
+            return .None
+        }
+    }
+
+    if !closed {
+        sb_push(mut out, "pkg_syntax", path, head_line, "unterminated Package block in package.blood")
+        return .None
+    }
+    if !sb_pkg_skip_trivia(src, mut pos, mut line, path, mut out) {
+        return .None
+    }
+    if pos < n {
+        sb_push(mut out, "pkg_syntax", path, line, "unexpected trailing tokens after Package block in package.blood")
+        return .None
+    }
+    if !saw_name {
+        sb_push(mut out, "pkg_syntax", path, head_line, "package.blood is missing required 'name' field")
+    }
+    if !saw_caps {
+        sb_push(mut out, "pkg_caps", path, head_line, "package.blood must explicitly declare caps: []")
+    }
+    if out.len() != before {
+        return .None
+    }
+    .Some(SandboxPkg {
+        name: move pkg_name
+        unloaded: move unloaded
+        deps: move deps
+    })
+}
+
+/// Parses and validates `src` as a sandboxed `package.blood`, returning the first
+/// violation message on failure.
+pub fn parse_sandbox_package_blood(src: str) -> Result<SandboxPkg, str> {
+    let violations: Vec<SandboxViolation> = Vec.new<SandboxViolation>()
+    match validate_sandbox_package_blood(src, "package.blood", mut violations) {
+        .Some(pkg) => .Ok(move pkg),
+        .None => {
+            if violations.len() > 0u64 {
+                .Err(violations[0u64].message.clone())
+            } else {
+                .Err("invalid sandboxed package.blood")
+            }
+        },
+    }
+}
+
+/// Returns `.Some(reason)` when `src` violates the strict sandbox `package.blood`
+/// allowlist, or `.None` when it is accepted.
+pub fn sandbox_package_blood_policy_error(src: str) -> Option<str> {
+    match parse_sandbox_package_blood(src) {
+        .Ok { .. } => .None,
+        .Err { error } => .Some(move error),
+    }
+}
+
+/// Emits a canonical, clean `package.blood` containing only `name`, `caps: []`,
+/// validated `unloaded` entries (when non-empty), and `Dep { name, caps: [] }`.
+pub fn synthesize_sandbox_package_blood(pkg: SandboxPkg) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("Package {\n")
+    b.push_str("    name: ")
+    json_push_str(mut b, pkg.name)
+    b.push_str("\n")
+    b.push_str("    caps: []\n")
+    if pkg.unloaded.len() > 0u64 {
+        b.push_str("    unloaded: [")
+        let ui: u64 = 0u64
+        while ui < pkg.unloaded.len() {
+            if ui > 0u64 {
+                b.push_str(", ")
+            }
+            json_push_str(mut b, pkg.unloaded[ui])
+            ui += 1u64
+        }
+        b.push_str("]\n")
+    }
+    if pkg.deps.len() == 0u64 {
+        b.push_str("    deps: []\n")
+    } else {
+        b.push_str("    deps: [\n")
+        let di: u64 = 0u64
+        while di < pkg.deps.len() {
+            b.push_str("        Dep { name: ")
+            json_push_str(mut b, pkg.deps[di])
+            b.push_str(", caps: [] },\n")
+            di += 1u64
+        }
+        b.push_str("    ]\n")
+    }
+    b.push_str("}\n")
+    bytes_to_str_lossy(b)
+}
+
+// ---------------------------------------------------------------------------
+// Forbidden-syntax scanner for `.blood` source files
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv enum SbTokState {
+    None
+    Dot
+    At
+    Namespace
+    Std
+    StdDot
+    StdOs
+    StdOsDot
+}
+
+priv fn sb_skip_raw_string(
+    src: str,
+    mut pos: u64,
+    mut line: u64,
+    hashes: u64,
+    path: str,
+    mut out: Vec<SandboxViolation>,
+) -> bool {
+    let n: u64 = src.len()
+    let start_line: u64 = line
+    // `pos` points at the opening '"'.
+    pos += 1u64
+    while pos < n {
+        let c: u8 = src.byte(pos)
+        if c == '\n' {
+            line += 1u64
+            pos += 1u64
+        } else if c == '"' {
+            if pos + 1u64 + hashes <= n {
+                let matched: bool = true
+                let k: u64 = 0u64
+                while k < hashes {
+                    if src.byte(pos + 1u64 + k) != '#' {
+                        matched = false
+                        break
+                    }
+                    k += 1u64
+                }
+                if matched {
+                    pos += 1u64 + hashes
+                    return true
+                }
+            }
+            pos += 1u64
+        } else {
+            pos += 1u64
+        }
+    }
+    sb_push(mut out, "unterminated_literal", path, start_line, "unterminated raw string literal")
+    false
+}
+
+priv fn sb_skip_char_literal(
+    src: str,
+    mut pos: u64,
+    line: u64,
+    path: str,
+    mut out: Vec<SandboxViolation>,
+) -> bool {
+    let n: u64 = src.len()
+    pos += 1u64
+    if pos >= n {
+        sb_push(mut out, "unterminated_literal", path, line, "unterminated character literal")
+        return false
+    }
+    if src.byte(pos) == '\\' {
+        pos += 1u64
+        if pos >= n {
+            sb_push(mut out, "unterminated_literal", path, line, "unterminated character escape")
+            return false
+        }
+        let esc: u8 = src.byte(pos)
+        pos += 1u64
+        if esc == 'u' && pos < n && src.byte(pos) == '{' {
+            while pos < n && src.byte(pos) != '}' && src.byte(pos) != '\n' {
+                pos += 1u64
+            }
+            if pos < n && src.byte(pos) == '}' {
+                pos += 1u64
+            }
+        } else if esc == 'x' {
+            if pos + 2u64 <= n {
+                pos += 2u64
+            }
+        }
+    } else if src.byte(pos) == '\'' || src.byte(pos) == '\n' {
+        sb_push(mut out, "unterminated_literal", path, line, "invalid or empty character literal")
+        return false
+    } else {
+        let dec: std.text.Decoded = std.text.decode_char(src, pos)
+        if dec.len == 0u64 {
+            sb_push(mut out, "unterminated_literal", path, line, "invalid UTF-8 in character literal")
+            return false
+        }
+        pos += dec.len
+    }
+    if pos >= n || src.byte(pos) != '\'' {
+        sb_push(mut out, "unterminated_literal", path, line, "unterminated character literal")
+        return false
+    }
+    pos += 1u64
+    true
+}
+
+priv fn sb_scan_interp_string(
+    src: str,
+    mut pos: u64,
+    mut line: u64,
+    multiline: bool,
+    depth: u32,
+    path: str,
+    mut out: Vec<SandboxViolation>,
+) -> bool {
+    let n: u64 = src.len()
+    let start_line: u64 = line
+    pos += if multiline { 3u64 } else { 1u64 }
+    while pos < n {
+        let c: u8 = src.byte(pos)
+        if c == '\\' {
+            pos += 1u64
+            if pos >= n {
+                sb_push(mut out, "unterminated_literal", path, start_line, "unterminated string escape")
+                return false
+            }
+            if src.byte(pos) == '\n' {
+                line += 1u64
+            }
+            pos += 1u64
+        } else if c == '$' && pos + 1u64 < n && src.byte(pos + 1u64) == '{' {
+            pos += 2u64
+            if !sb_scan_code(src, mut pos, mut line, true, depth + 1u32, path, mut out) {
+                return false
+            }
+        } else if multiline && c == '"' && pos + 2u64 < n && src.byte(pos + 1u64) == '"' && src.byte(pos + 2u64) == '"' {
+            pos += 3u64
+            return true
+        } else if !multiline && c == '"' {
+            pos += 1u64
+            return true
+        } else if c == '\n' {
+            if !multiline {
+                sb_push(mut out, "unterminated_literal", path, start_line, "unterminated string literal")
+                return false
+            }
+            line += 1u64
+            pos += 1u64
+        } else {
+            pos += 1u64
+        }
+    }
+    sb_push(mut out, "unterminated_literal", path, start_line, "unterminated string literal")
+    false
+}
+
+priv fn sb_step_ident(
+    id: str,
+    state: SbTokState,
+    line: u64,
+    path: str,
+    mut out: Vec<SandboxViolation>,
+) -> SbTokState {
+    match state {
+        SbTokState.At => {
+            if id == "export"
+                || id == "c_fn"
+                || id == "intrinsic"
+                || id == "c_symbol"
+                || id == "indirect"
+                || id == "target_feature"
+                || id.starts_with("objc")
+            {
+                sb_push(mut out, "forbidden_syntax", path, line, "forbidden attribute '@${id}' in sandboxed mod")
+            }
+            SbTokState.None
+        },
+        SbTokState.Namespace => {
+            if is_sdk_or_internal_pkg_name(id) {
+                sb_push(mut out, "forbidden_namespace", path, line, "forbidden reserved namespace '${id}' in sandboxed mod")
+            }
+            SbTokState.None
+        },
+        SbTokState.StdDot => {
+            if id == "Unsafe" || id == "rt" || id == "ffi" || id == "sys" {
+                sb_push(mut out, "forbidden_syntax", path, line, "forbidden reference 'std.${id}' in sandboxed mod")
+                SbTokState.None
+            } else if id == "os" {
+                SbTokState.StdOs
+            } else {
+                SbTokState.None
+            }
+        },
+        SbTokState.StdOsDot => {
+            if id == "Libc" {
+                sb_push(mut out, "forbidden_syntax", path, line, "forbidden reference 'std.os.Libc' in sandboxed mod")
+            }
+            SbTokState.None
+        },
+        SbTokState.Dot => {
+            // Method/field/variant access (for example `Rect.union` or `VoxelShape.union`).
+            SbTokState.None
+        },
+        SbTokState.None | SbTokState.Std | SbTokState.StdOs => {
+            if id == "union" {
+                sb_push(mut out, "forbidden_syntax", path, line, "forbidden keyword 'union' in sandboxed mod")
+                SbTokState.None
+            } else if id == "extern" {
+                sb_push(mut out, "forbidden_syntax", path, line, "forbidden keyword 'extern' in sandboxed mod")
+                SbTokState.None
+            } else if id == "namespace" {
+                SbTokState.Namespace
+            } else if id == "std" {
+                SbTokState.Std
+            } else {
+                SbTokState.None
+            }
+        },
+    }
+}
+
+priv fn sb_scan_code(
+    src: str,
+    mut pos: u64,
+    mut line: u64,
+    stop_at_rbrace: bool,
+    depth: u32,
+    path: str,
+    mut out: Vec<SandboxViolation>,
+) -> bool {
+    if depth > SANDBOX_MAX_INTERP_DEPTH {
+        sb_push(mut out, "syntax_depth", path, line, "string interpolation nesting exceeds sandbox limit")
+        return false
+    }
+    let n: u64 = src.len()
+    let start_line: u64 = line
+    let brace_depth: u32 = 0u32
+    let state: SbTokState = SbTokState.None
+
+    while pos < n {
+        let c: u8 = src.byte(pos)
+        if c == ' ' || c == '\t' || c == '\r' {
+            pos += 1u64
+        } else if c == '\n' {
+            line += 1u64
+            pos += 1u64
+        } else if c == '/' && pos + 1u64 < n && src.byte(pos + 1u64) == '/' {
+            pos += 2u64
+            while pos < n && src.byte(pos) != '\n' {
+                pos += 1u64
+            }
+        } else if c == '/' && pos + 1u64 < n && src.byte(pos + 1u64) == '*' {
+            sb_push(mut out, "comment_smuggling", path, line, "block comments are not allowed in Blood source")
+            return false
+        } else if c == '"' {
+            let is_ml: bool = pos + 2u64 < n && src.byte(pos + 1u64) == '"' && src.byte(pos + 2u64) == '"'
+            if !sb_scan_interp_string(src, mut pos, mut line, is_ml, depth, path, mut out) {
+                return false
+            }
+            state = SbTokState.None
+        } else if c == '\'' {
+            if !sb_skip_char_literal(src, mut pos, line, path, mut out) {
+                return false
+            }
+            state = SbTokState.None
+        } else if c == 'r' && pos + 1u64 < n && (src.byte(pos + 1u64) == '"' || src.byte(pos + 1u64) == '#') {
+            if src.byte(pos + 1u64) == '#' && pos + 2u64 < n && sb_is_ident_start(src.byte(pos + 2u64)) {
+                // Raw identifier `r#ident`: strip prefix so `std.r#rt` cannot bypass the check.
+                pos += 2u64
+                let istart: u64 = pos
+                while pos < n && sb_is_ident_cont(src.byte(pos)) {
+                    pos += 1u64
+                }
+                let id: str = src[istart..pos].clone()
+                state = sb_step_ident(id, state, line, path, mut out)
+            } else {
+                let hpos: u64 = pos + 1u64
+                let hashes: u64 = 0u64
+                while hpos < n && src.byte(hpos) == '#' {
+                    hashes += 1u64
+                    hpos += 1u64
+                }
+                if hpos < n && src.byte(hpos) == '"' {
+                    pos = hpos
+                    if !sb_skip_raw_string(src, mut pos, mut line, hashes, path, mut out) {
+                        return false
+                    }
+                    state = SbTokState.None
+                } else {
+                    sb_push(mut out, "unterminated_literal", path, line, "malformed raw string or raw identifier")
+                    return false
+                }
+            }
+        } else if sb_is_ident_start(c) {
+            let istart: u64 = pos
+            pos += 1u64
+            while pos < n && sb_is_ident_cont(src.byte(pos)) {
+                pos += 1u64
+            }
+            let id: str = src[istart..pos].clone()
+            state = sb_step_ident(id, state, line, path, mut out)
+        } else if c >= '0' && c <= '9' {
+            pos += 1u64
+            while pos < n && sb_is_ident_cont(src.byte(pos)) {
+                pos += 1u64
+            }
+            state = SbTokState.None
+        } else if c == '.' {
+            if pos + 1u64 < n && src.byte(pos + 1u64) == '.' {
+                while pos < n && src.byte(pos) == '.' {
+                    pos += 1u64
+                }
+                state = SbTokState.None
+            } else {
+                pos += 1u64
+                state = match state {
+                    SbTokState.Std => SbTokState.StdDot,
+                    SbTokState.StdOs => SbTokState.StdOsDot,
+                    _ => SbTokState.Dot,
+                }
+            }
+        } else if c == '@' {
+            pos += 1u64
+            state = SbTokState.At
+        } else if c == '{' {
+            pos += 1u64
+            if stop_at_rbrace {
+                brace_depth += 1u32
+            }
+            state = SbTokState.None
+        } else if c == '}' {
+            pos += 1u64
+            if stop_at_rbrace {
+                if brace_depth == 0u32 {
+                    return true
+                }
+                brace_depth -= 1u32
+            }
+            state = SbTokState.None
+        } else {
+            pos += 1u64
+            state = SbTokState.None
+        }
+    }
+    if stop_at_rbrace {
+        sb_push(mut out, "unterminated_literal", path, start_line, "unterminated string interpolation")
+        return false
+    }
+    true
+}
+
+/// Scans one `.blood` source file for forbidden sandbox syntax (`union`, `extern`,
+/// `@export`, `@c_fn`, `@intrinsic`, `@c_symbol`, `@indirect`, `@target_feature`,
+/// `@objc*`, `std.Unsafe`, `std.rt`, `std.ffi`, `std.os.Libc`, `std.sys`, and
+/// reserved `namespace` declarations), appending violations to `out`.
+pub fn scan_sandbox_blood_source(src: str, path: str, mut out: Vec<SandboxViolation>) {
+    if !sb_check_text_hygiene(src, path, mut out) {
+        return
+    }
+    let pos: u64 = 0u64
+    let line: u64 = 1u64
+    let _ok: bool = sb_scan_code(src, mut pos, mut line, false, 0u32, path, mut out)
+}
+
+// ---------------------------------------------------------------------------
+// Manifest capability policy & directory / archive sandbox checks
+// ---------------------------------------------------------------------------
+
+/// Checks a parsed `marrow.blood` manifest's capability masks against the sandbox
+/// policy (`CAP_REMOTE_DENY_MASK` and `CAP_WORKBENCH_DEFAULT_MASK`).
+pub fn check_sandbox_manifest_caps(
+    m: manifest.ModManifest,
+    path: str,
+    opts: SandboxOptions,
+    mut out: Vec<SandboxViolation>,
+) {
+    if m.allow_caps != 0u64 {
+        sb_push(mut out, "forbidden_cap", path, 0u64, "sandboxed manifest cannot declare allow_caps (${manifest.format_caps(m.allow_caps)})")
+    }
+    if manifest.has_unknown_caps(m.caps_mask) {
+        sb_push(mut out, "forbidden_cap", path, 0u64, "manifest declares unassigned capability bits outside CAP_VALID_MASK")
+    }
+    let remote_denied: u64 = m.caps_mask & manifest.CAP_REMOTE_DENY_MASK
+    if remote_denied != 0u64 {
+        sb_push(mut out, "forbidden_cap", path, 0u64, "capability ${manifest.format_caps(remote_denied)} is always denied in sandbox mode")
+    }
+    let always_denied_sens: u64 = m.caps_mask & (manifest.CAP_MIC | manifest.CAP_FILES)
+    if always_denied_sens != 0u64 {
+        sb_push(mut out, "forbidden_cap", path, 0u64, "sensitive capability ${manifest.format_caps(always_denied_sens)} is always denied in sandbox mode")
+    }
+    let allowed: u64 = if opts.allow_input_write {
+        manifest.CAP_WORKBENCH_DEFAULT_MASK | manifest.CAP_INPUT_WRITE | manifest.CAP_MENU_WRITE
+    } else {
+        manifest.CAP_WORKBENCH_DEFAULT_MASK
+    }
+    let already_reported: u64 = manifest.CAP_REMOTE_DENY_MASK | manifest.CAP_MIC | manifest.CAP_FILES
+    let input_denied: u64 = (m.caps_mask & manifest.CAP_VALID_MASK) & (~allowed) & (~already_reported)
+    if input_denied != 0u64 {
+        sb_push(mut out, "sensitive_cap", path, 0u64, "sensitive capability ${manifest.format_caps(input_denied)} is denied in sandbox mode (pass --allow-input-write to permit)")
+    }
+}
+
+priv fn sb_is_skipped_root_dir(name: str) -> bool {
+    let lo: str = prim.ascii_to_lower(name)
+    lo == ".git"
+        || lo == ".blood"
+        || lo == ".marrow-job"
+        || lo == "build"
+        || lo == "target"
+        || lo == "dist"
+}
+
+priv fn sb_walk_mod_dir(
+    root_dir: str,
+    abs_root: str,
+    rel_prefix: str,
+    depth: u32,
+    mut file_count: u64,
+    mut blood_rels: Vec<str>,
+    mut out: Vec<SandboxViolation>,
+) needs { std.sys.Fs } {
+    if depth > SANDBOX_MAX_DIR_DEPTH {
+        sb_push(mut out, "dir_depth", rel_prefix, 0u64, "directory nesting exceeds sandbox limit")
+        return
+    }
+    let cur: str = if rel_prefix.len() == 0u64 { root_dir.clone() } else { pjoin(root_dir, rel_prefix) }
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(cur)?
+    } catch {
+        std.sys.IoError { .. } => {
+            let label: str = if rel_prefix.len() == 0u64 { root_dir.clone() } else { rel_prefix.clone() }
+            sb_push(mut out, "unreadable_dir", label, 0u64, "cannot list directory")
+            return
+        },
+    }
+    let names: Vec<str> = Vec.with_capacity<str>(entries.len())
+    let i: u64 = 0u64
+    while i < entries.len() {
+        names.push(entries[i].name.clone())
+        i += 1u64
+    }
+    names.sort()
+
+    let j: u64 = 0u64
+    while j < names.len() {
+        let nm: str = names[j].clone()
+        j += 1u64
+        if nm.len() == 0u64 || nm == "." || nm == ".." {
+            continue
+        }
+        let rel: str = if rel_prefix.len() == 0u64 { nm.clone() } else { "${rel_prefix}/${nm}" }
+        let full: str = pjoin(root_dir, rel)
+        let expected: str = pjoin(abs_root, rel)
+        match parity_lstat_res(full) {
+            .Err(_) => {
+                sb_push(mut out, "unreadable_file", rel, 0u64, "cannot inspect entry metadata")
+            },
+            .Ok(st) => {
+                if st.kind == std.sys.FileKind.Symlink {
+                    sb_push(mut out, "symlink", rel, 0u64, "symlinks are not allowed in sandboxed mods")
+                    continue
+                }
+                let resolved: str = parity_resolve_clean_path(full)
+                if !parity_paths_equal(resolved, expected) {
+                    sb_push(mut out, "symlink", rel, 0u64, "redirected or junction path is not allowed in sandboxed mods")
+                    continue
+                }
+                if st.kind == std.sys.FileKind.Dir {
+                    if rel_prefix.len() == 0u64 && sb_is_skipped_root_dir(nm) {
+                        continue
+                    }
+                    if nm.byte(0u64) == '.' {
+                        sb_push(mut out, "forbidden_file", rel, 0u64, "hidden directory is not allowed in sandboxed mods")
+                        continue
+                    }
+                    sb_walk_mod_dir(root_dir, abs_root, rel, depth + 1u32, mut file_count, mut blood_rels, mut out)
+                } else if st.kind == std.sys.FileKind.File {
+                    file_count += 1u64
+                    if file_count > manifest.MAX_ASSETS_ARCHIVE_ENTRIES.to_u64() {
+                        sb_push(mut out, "too_many_files", rel, 0u64, "mod directory exceeds maximum sandbox file count")
+                        return
+                    }
+                    if rel_prefix.len() == 0u64 && nm == ".gitignore" {
+                        continue
+                    }
+                    let is_asset: bool = rel.starts_with("assets/") || rel.starts_with("data/")
+                    let rel_raw: [u8] = rel
+                    if is_asset {
+                        if !manifest.is_allowed_asset_entry_path(rel_raw) {
+                            sb_push(mut out, "forbidden_file", rel, 0u64, "file extension or path is not allowed in sandboxed mod assets")
+                        }
+                    } else {
+                        if !manifest.is_allowed_marrow_entry_path(rel_raw) {
+                            sb_push(mut out, "forbidden_file", rel, 0u64, "file extension or path is not allowed in sandboxed mod sources")
+                            continue
+                        }
+                        let base_lo: str = prim.ascii_to_lower(nm)
+                        if base_lo == "package.blood" && rel != "package.blood" {
+                            sb_push(mut out, "nested_package", rel, 0u64, "nested package.blood is not allowed in sandbox mode")
+                        } else if base_lo == "marrow.blood" && rel != "marrow.blood" {
+                            sb_push(mut out, "nested_manifest", rel, 0u64, "nested marrow.blood is not allowed in sandbox mode")
+                        } else if rel != "package.blood" && rel != "marrow.blood" && prim.has_ext_ci(rel_raw, ".blood") {
+                            blood_rels.push(move rel)
+                        }
+                    }
+                } else {
+                    sb_push(mut out, "forbidden_file", rel, 0u64, "special (non-regular) file is not allowed in sandboxed mods")
+                }
+            },
+        }
+    }
+}
+
+priv fn sb_format_manifest_err(err: manifest.ManifestError) -> (u64, str) {
+    match err {
+        manifest.ManifestError.Syntax { line } => (line.to_u64(), "invalid manifest syntax"),
+        manifest.ManifestError.UnknownCap { line } => (line.to_u64(), "unknown capability in marrow.blood"),
+        manifest.ManifestError.MissingField { line } => (line.to_u64(), "missing required field in marrow.blood"),
+        manifest.ManifestError.MissingDep { .. } => (0u64, "missing dependency in marrow.blood"),
+        manifest.ManifestError.DuplicateId { .. } => (0u64, "duplicate mod id in marrow.blood"),
+        manifest.ManifestError.Cycle { .. } => (0u64, "dependency cycle in marrow.blood"),
+        manifest.ManifestError.HostCapDenied { .. } => (0u64, "host capability denied in marrow.blood"),
+    }
+}
+
+/// Runs the full static sandbox gate on a single mod directory `mod_dir`.
+pub fn check_mod_dir_sandbox(
+    mod_dir: str,
+    opts: SandboxOptions,
+) -> Vec<SandboxViolation> needs { std.sys.Fs } {
+    let out: Vec<SandboxViolation> = Vec.new<SandboxViolation>()
+    match parity_lstat_res(mod_dir) {
+        .Err(_) => {
+            sb_push(mut out, "missing_dir", doc_normalize_path(mod_dir), 0u64, "mod directory does not exist or cannot be read")
+            return out
+        },
+        .Ok(st) => {
+            if st.kind == std.sys.FileKind.Symlink {
+                sb_push(mut out, "symlink", doc_normalize_path(mod_dir), 0u64, "mod directory cannot be a symlink in sandbox mode")
+                return out
+            }
+            if st.kind != std.sys.FileKind.Dir {
+                sb_push(mut out, "missing_dir", doc_normalize_path(mod_dir), 0u64, "path is not a directory")
+                return out
+            }
+        },
+    }
+
+    let abs_root: str = parity_resolve_clean_path(mod_dir)
+    let file_count: u64 = 0u64
+    let blood_rels: Vec<str> = Vec.new<str>()
+    sb_walk_mod_dir(mod_dir, abs_root, "", 0u32, mut file_count, mut blood_rels, mut out)
+
+    let pkg_path: str = pjoin(mod_dir, "package.blood")
+    match parity_lstat_res(pkg_path) {
+        .Ok(st) => {
+            if st.kind == std.sys.FileKind.File {
+                match fs_read_text(pkg_path) {
+                    .Some(pkg_src) => {
+                        let _ = validate_sandbox_package_blood(pkg_src, "package.blood", mut out)
+                    },
+                    .None => sb_push(mut out, "unreadable_file", "package.blood", 0u64, "cannot read package.blood as UTF-8"),
+                }
+            }
+        },
+        .Err(_) => sb_push(mut out, "missing_file", "package.blood", 0u64, "missing required package.blood"),
+    }
+
+    let man_path: str = pjoin(mod_dir, "marrow.blood")
+    match parity_lstat_res(man_path) {
+        .Ok(st) => {
+            if st.kind == std.sys.FileKind.File {
+                match fs_read_text(man_path) {
+                    .Some(man_src) => {
+                        if sb_check_text_hygiene(man_src, "marrow.blood", mut out) {
+                            let parsed_res: Result<manifest.ModManifest, manifest.ManifestError> = try {
+                                let m: manifest.ModManifest = manifest.parse_manifest(man_src)?
+                                manifest.validate_dep_reqs(m)?
+                                m
+                            }
+                            match parsed_res {
+                                .Ok { value } => check_sandbox_manifest_caps(value, "marrow.blood", opts, mut out),
+                                .Err { error } => {
+                                    let info: (u64, str) = sb_format_manifest_err(error)
+                                    sb_push(mut out, "manifest_invalid", "marrow.blood", info.0, info.1)
+                                },
+                            }
+                        }
+                    },
+                    .None => sb_push(mut out, "unreadable_file", "marrow.blood", 0u64, "cannot read marrow.blood as UTF-8"),
+                }
+            }
+        },
+        .Err(_) => sb_push(mut out, "missing_file", "marrow.blood", 0u64, "missing required marrow.blood"),
+    }
+
+    let bi: u64 = 0u64
+    while bi < blood_rels.len() {
+        let rel: str = blood_rels[bi].clone()
+        let full: str = pjoin(mod_dir, rel)
+        match fs_read_bytes(full) {
+            .Some(raw) => {
+                if raw.len() > SANDBOX_MAX_SOURCE_BYTES {
+                    sb_push(mut out, "file_too_large", rel, 0u64, "Blood source file exceeds 16 MiB sandbox limit")
+                } else {
+                    let txt_res: Result<str, std.Malformed> = try std.text.from_utf8_slice(raw.view_of())
+                    match txt_res {
+                        .Ok { value } => scan_sandbox_blood_source(value, rel, mut out),
+                        .Err { .. } => sb_push(mut out, "unreadable_file", rel, 0u64, "Blood source file is not valid UTF-8"),
+                    }
+                }
+            },
+            .None => sb_push(mut out, "unreadable_file", rel, 0u64, "cannot read Blood source file"),
+        }
+        bi += 1u64
+    }
+    out
+}
+
+/// Validates a `.marrow` source archive or an `assets` `.zip` archive in memory
+/// against the strict archive allowlist, structural ZIP checks, and (for `.marrow`)
+/// the `package.blood`, `marrow.blood` capability, and `.blood` syntax sandbox gates.
+pub fn check_archive_file_sandbox(
+    archive_path: str,
+    opts: SandboxOptions,
+) -> Vec<SandboxViolation> needs { std.sys.Fs } {
+    let out: Vec<SandboxViolation> = Vec.new<SandboxViolation>()
+    let label: str = doc_normalize_path(archive_path)
+    match parity_lstat_res(archive_path) {
+        .Err(_) => {
+            sb_push(mut out, "missing_file", label, 0u64, "archive does not exist or cannot be read")
+            return out
+        },
+        .Ok(st) => {
+            if st.kind == std.sys.FileKind.Symlink {
+                sb_push(mut out, "symlink", label, 0u64, "archive path cannot be a symlink in sandbox mode")
+                return out
+            }
+            if st.kind != std.sys.FileKind.File {
+                sb_push(mut out, "archive_invalid", label, 0u64, "archive path is not a regular file")
+                return out
+            }
+        },
+    }
+    let .Some(bytes) = fs_read_bytes(archive_path) else {
+        sb_push(mut out, "unreadable_file", label, 0u64, "cannot read archive bytes")
+        return out
+    }
+    let raw: [u8] = bytes.view_of()
+    let path_raw: [u8] = archive_path
+    if prim.has_ext_ci(path_raw, ".zip") {
+        let res: Result<u64, manifest.ManifestError> = try manifest.validate_assets_archive(raw)
+        if res is .Err { .. } {
+            sb_push(mut out, "archive_invalid", label, 0u64, "assets .zip failed strict archive validation (allowlist, LFH, overlap, symlink, traversal, duplicate, or ratio check)")
+        }
+        return out
+    }
+    if !prim.has_ext_ci(path_raw, ".marrow") {
+        sb_push(mut out, "archive_invalid", label, 0u64, "expected a .marrow code archive or .zip assets archive")
+        return out
+    }
+
+    let man_res: Result<manifest.ModManifest, manifest.ManifestError> = try manifest.validate_marrow_archive(raw)
+    let man: manifest.ModManifest = match man_res {
+        .Ok { value } => move value,
+        .Err { error } => {
+            let msg: str = match error {
+                manifest.ManifestError.MissingField { line } => if line == 0u32 {
+                    ".marrow archive is missing root marrow.blood"
+                } else {
+                    "marrow.blood is missing a required field"
+                },
+                manifest.ManifestError.Syntax { line } => if line == 0u32 {
+                    ".marrow archive failed strict archive validation (allowlist, LFH, overlap, symlink, traversal, duplicate, or ratio check)"
+                } else {
+                    "invalid syntax in archived marrow.blood"
+                },
+                _ => sb_format_manifest_err(error).1,
+            }
+            sb_push(mut out, "archive_invalid", label, 0u64, msg)
+            return out
+        },
+    }
+    check_sandbox_manifest_caps(man, "marrow.blood", opts, mut out)
+
+    let arch_res: Result<zip.ZipArchive, zip.ZipError> = try zip.open_zip(raw, manifest.MAX_ARCHIVE_ENTRIES, manifest.MAX_ARCHIVE_BYTES)
+    let .Ok { value: arch } = arch_res else {
+        sb_push(mut out, "archive_invalid", label, 0u64, "failed to reopen validated .marrow archive")
+        return out
+    }
+    let saw_pkg: bool = false
+    let i: u64 = 0u64
+    while i < arch.entries.len() {
+        let e: zip.ZipEntry = arch.entries[i]
+        i += 1u64
+        if e.is_dir {
+            continue
+        }
+        let nraw: [u8] = zip.entry_name(raw, e)
+        if !prim.has_ext_ci(nraw, ".blood") {
+            continue
+        }
+        let name_res: Result<str, std.Malformed> = try std.text.from_utf8_slice(nraw)
+        let .Ok { value: rel } = name_res else {
+            sb_push(mut out, "archive_invalid", label, 0u64, "non-UTF-8 entry name in .marrow archive")
+            continue
+        }
+        let base_lo: str = prim.ascii_to_lower(pbase(rel))
+        if base_lo == "package.blood" && rel != "package.blood" {
+            sb_push(mut out, "nested_package", rel, 0u64, "nested package.blood is not allowed in sandbox mode")
+            continue
+        }
+        if base_lo == "marrow.blood" && rel != "marrow.blood" {
+            sb_push(mut out, "nested_manifest", rel, 0u64, "nested marrow.blood is not allowed in sandbox mode")
+            continue
+        }
+        let read_ratio: u32 = if e.uncomp_size <= manifest.ARCHIVE_RATIO_FLOOR_BYTES {
+            SANDBOX_SMALL_ENTRY_READ_RATIO
+        } else {
+            manifest.MAX_ARCHIVE_RATIO
+        }
+        let data_res: Result<Vec<u8>, zip.ZipError> = try zip.read_entry(raw, e, SANDBOX_MAX_SOURCE_BYTES, read_ratio)
+        let .Ok { value: data } = data_res else {
+            sb_push(mut out, "archive_invalid", rel, 0u64, "failed to extract archived .blood entry (CRC, size, or ratio check)")
+            continue
+        }
+        let txt_res: Result<str, std.Malformed> = try std.text.from_utf8_slice(data.view_of())
+        let .Ok { value: src } = txt_res else {
+            sb_push(mut out, "unreadable_file", rel, 0u64, "archived .blood entry is not valid UTF-8")
+            continue
+        }
+        if rel == "package.blood" {
+            saw_pkg = true
+            let _ = validate_sandbox_package_blood(src, "package.blood", mut out)
+        } else if rel == "marrow.blood" {
+            let _ = sb_check_text_hygiene(src, "marrow.blood", mut out)
+        } else {
+            scan_sandbox_blood_source(src, rel, mut out)
+        }
+    }
+    if !saw_pkg {
+        sb_push(mut out, "missing_file", "package.blood", 0u64, ".marrow archive is missing required root package.blood")
+    }
+    out
+}
+
+/// Appends `"sandbox":{"ok":...,"violations":N,"items":[...]}` (without leading comma) to `jb`.
+pub fn sandbox_push_json_field(mut jb: std.bytes.Bytes, violations: Vec<SandboxViolation>) {
+    jb.push_str("\"sandbox\":{\"ok\":")
+    jb.push_str(if violations.len() == 0u64 { "true" } else { "false" })
+    jb.push_str(",\"violations\":")
+    jb.push_u64(violations.len())
+    jb.push_str(",\"items\":[")
+    let i: u64 = 0u64
+    while i < violations.len() {
+        if i > 0u64 {
+            jb.push_byte(',')
+        }
+        jb.push_str("{\"rule\":")
+        json_push_str(mut jb, violations[i].rule)
+        jb.push_str(",\"path\":")
+        json_push_str(mut jb, violations[i].path)
+        jb.push_str(",\"line\":")
+        jb.push_u64(violations[i].line)
+        jb.push_str(",\"message\":")
+        json_push_str(mut jb, violations[i].message)
+        jb.push_byte('}')
+        i += 1u64
+    }
+    jb.push_str("]}")
+}
+
+/// Formats a standalone JSON report for `marrow check --sandbox` (archive or early-fail path).
+pub fn format_sandbox_only_json(violations: Vec<SandboxViolation>) -> str {
+    let jb: std.bytes.Bytes = std.bytes.Bytes.new()
+    jb.push_str("{\"ok\":")
+    jb.push_str(if violations.len() == 0u64 { "true" } else { "false" })
+    jb.push_byte(',')
+    sandbox_push_json_field(mut jb, violations)
+    jb.push_byte('}')
+    bytes_to_str_lossy(jb)
+}
+
+/// Formats sandbox violations as a concise multi-line diagnostic string.
+pub fn format_sandbox_violations_text(violations: Vec<SandboxViolation>) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < violations.len() {
+        if i > 0u64 {
+            b.push_byte('\n')
+        }
+        b.push_str(violations[i].path)
+        if violations[i].line > 0u64 {
+            b.push_byte(':')
+            b.push_u64(violations[i].line)
+        }
+        b.push_str(": [")
+        b.push_str(violations[i].rule)
+        b.push_str("] ")
+        b.push_str(violations[i].message)
+        i += 1u64
+    }
+    bytes_to_str_lossy(b)
+}
+
+// ---------------------------------------------------------------------------
+// Offline toolchain environment & bounded `spawn_io` timeout runner
+// ---------------------------------------------------------------------------
+
+priv fn sb_str_has_nul(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i) == 0u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn sb_env_key_matches(a: str, b: str, fold_case: bool) -> bool {
+    if fold_case {
+        let ar: [u8] = a
+        let br: [u8] = b
+        prim.ascii_eq_ignore_case(ar, br)
+    } else {
+        a == b
+    }
+}
+
+priv fn sb_env_upsert(mut entries: Vec<BenchAbEnvEntry>, key: str, value: str, fold_case: bool) {
+    let kept: Vec<BenchAbEnvEntry> = Vec.with_capacity<BenchAbEnvEntry>(entries.len() + 1u64)
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if !sb_env_key_matches(entries[i].key, key, fold_case) {
+            kept.push(BenchAbEnvEntry {
+                key: entries[i].key.clone()
+                value: entries[i].value.clone()
+            })
+        }
+        i += 1u64
+    }
+    kept.push(BenchAbEnvEntry { key: key.clone(), value: value.clone() })
+    entries = move kept
+}
+
+/// Applies the offline, local-toolchain sandbox environment overrides to `base`
+/// (`BLOOD_OFFLINE=1`, `BLOOD_TOOLCHAIN_AUTO=0`, `BLOOD_TOOLCHAIN=local`),
+/// deduplicating keys (ASCII case-insensitively when `fold_case` is `true`) and
+/// dropping invalid empty-key or NUL-containing entries.
+pub fn build_sandbox_blood_env_from(base: Vec<str>, fold_case: bool) -> Vec<str> {
+    let entries: Vec<BenchAbEnvEntry> = Vec.with_capacity<BenchAbEnvEntry>(base.len() + 3u64)
+    let i: u64 = 0u64
+    while i < base.len() {
+        let kv: str = base[i].clone()
+        if !sb_str_has_nul(kv) {
+            if bab_find_substr(kv, "=", 0u64) is .Some(eq) {
+                if eq > 0u64 {
+                    entries.push(BenchAbEnvEntry {
+                        key: kv[0u64..eq].clone()
+                        value: kv[eq + 1u64..kv.len()].clone()
+                    })
+                }
+            }
+        }
+        i += 1u64
+    }
+    sb_env_upsert(mut entries, "BLOOD_OFFLINE", "1", fold_case)
+    sb_env_upsert(mut entries, "BLOOD_TOOLCHAIN_AUTO", "0", fold_case)
+    sb_env_upsert(mut entries, "BLOOD_TOOLCHAIN", "local", fold_case)
+    bab_env_entries_to_kv_strs(entries)
+}
+
+/// Returns the current process environment with `BLOOD_OFFLINE=1`,
+/// `BLOOD_TOOLCHAIN_AUTO=0`, and `BLOOD_TOOLCHAIN=local` enforced.
+pub fn sandbox_blood_env() -> Vec<str> needs { std.sys.Env } {
+    let cur: Vec<str> = bab_env_entries_to_kv_strs(bab_current_process_env_entries())
+    build_sandbox_blood_env_from(cur, is_win())
+}
+
+priv fn sb_append_capped(mut dst: std.bytes.Bytes, chunk: [u8], mut truncated: bool) {
+    if chunk.len() == 0u64 {
+        return
+    }
+    if dst.len() >= SANDBOX_MAX_CAPTURE_BYTES {
+        truncated = true
+        return
+    }
+    let room: u64 = SANDBOX_MAX_CAPTURE_BYTES - dst.len()
+    if chunk.len() <= room {
+        dst.push_bytes(chunk)
+    } else {
+        dst.push_bytes(chunk[0u64..room])
+        truncated = true
+    }
+}
+
+/// Spawns `prog` with `args`, `cwd`, optional replacement `env`, and merged
+/// stdout/stderr using `std.sys.spawn_io` (`own_group: true`, `stdin: .Null`),
+/// polling `read_stdout_within` and `try_wait` until exit or `timeout_ms`.
+///
+/// On timeout, aborts the child process group/tree via `std.sys.IoChild.abort`
+/// and returns `code: 124`, `timed_out: true`.
+pub fn run_cmd_capture_env_timeout(
+    prog: str,
+    args: Vec<str>,
+    cwd: str,
+    env: Option<Vec<str>>,
+    timeout_ms: u64,
+) -> TimedCmdResult needs { std.sys.Process, std.sys.Clock } {
+    let cmd: std.sys.Command = std.sys.command(prog)
+    cmd.args = args.clone()
+    cmd.cwd = cwd.clone()
+    cmd.env = env.clone()
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null
+        stdout: std.sys.Stream.Capture
+        stderr: std.sys.Stream.MergeStdout
+        own_group: true
+        reset_sigpipe: true
+        detached: false
+    }
+    let spawn_res: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(cmd, opts)
+    let child: std.sys.IoChild = match spawn_res {
+        .Ok { value } => move value,
+        .Err { .. } => return TimedCmdResult {
+            code: 127u8
+            output: "failed to launch ${prog}"
+            timed_out: false
+            truncated: false
+        },
+    }
+
+    let t0: u64 = std.sys.Clock.now()
+    let budget_ns: u64 = if timeout_ms > 0xFFFF_FFFF_FFFF_FFFFu64 / 1_000_000u64 {
+        0xFFFF_FFFF_FFFF_FFFFu64 - t0
+    } else {
+        timeout_ms * 1_000_000u64
+    }
+    let deadline: u64 = if budget_ns > 0xFFFF_FFFF_FFFF_FFFFu64 - t0 {
+        0xFFFF_FFFF_FFFF_FFFFu64
+    } else {
+        t0 + budget_ns
+    }
+
+    let captured: std.bytes.Bytes = std.bytes.Bytes.new()
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+    let truncated: bool = false
+    let stdout_eof: bool = false
+
+    loop {
+        let now: u64 = std.sys.Clock.now()
+        if now >= deadline {
+            std.sys.IoChild.abort(move child)
+            return TimedCmdResult {
+                code: 124u8
+                output: bytes_to_str_lossy(captured)
+                timed_out: true
+                truncated: truncated
+            }
+        }
+        let rem_ns: u64 = deadline - now
+        let slice_ns: u64 = if rem_ns < SANDBOX_POLL_SLICE_NS { rem_ns } else { SANDBOX_POLL_SLICE_NS }
+
+        if !stdout_eof {
+            chunk.clear()
+            let rres: Result<u64, std.sys.IoError> = try std.sys.IoChild.read_stdout_within(mut child, mut chunk, slice_ns)
+            match rres {
+                .Ok { value } => {
+                    if value == 0u64 {
+                        stdout_eof = true
+                    } else {
+                        sb_append_capped(mut captured, chunk.view_of(), mut truncated)
+                    }
+                },
+                .Err { error } => {
+                    if error.kind != std.sys.IoKind.TimedOut && error.kind != std.sys.IoKind.WouldBlock {
+                        stdout_eof = true
+                    }
+                },
+            }
+        }
+
+        let wres: Result<Option<std.sys.Exit>, std.sys.IoError> = try std.sys.IoChild.try_wait(mut child)
+        match wres {
+            .Ok { value } => {
+                if value is .Some(ex) {
+                    // Drain any remaining buffered stdout up to a short cap so a
+                    // lingering descendant holding the pipe cannot stall cleanup.
+                    let drain_start: u64 = std.sys.Clock.now()
+                    let drain_cap: u64 = if drain_start < deadline && deadline - drain_start < SANDBOX_EXIT_DRAIN_NS {
+                        deadline - drain_start
+                    } else {
+                        SANDBOX_EXIT_DRAIN_NS
+                    }
+                    let drain_end: u64 = drain_start + drain_cap
+                    while !stdout_eof {
+                        let dn: u64 = std.sys.Clock.now()
+                        if dn >= drain_end {
+                            break
+                        }
+                        chunk.clear()
+                        let dres: Result<u64, std.sys.IoError> = try std.sys.IoChild.read_stdout_within(mut child, mut chunk, drain_end - dn)
+                        match dres {
+                            .Ok { value: got } => {
+                                if got == 0u64 {
+                                    stdout_eof = true
+                                } else {
+                                    sb_append_capped(mut captured, chunk.view_of(), mut truncated)
+                                }
+                            },
+                            .Err { .. } => break,
+                        }
+                    }
+                    let code: u8 = exit_code_of(ex)
+                    if stdout_eof {
+                        let _ = try std.sys.IoChild.close_exit(move child)
+                    } else {
+                        std.sys.IoChild.abort(move child)
+                    }
+                    return TimedCmdResult {
+                        code: code
+                        output: bytes_to_str_lossy(captured)
+                        timed_out: false
+                        truncated: truncated
+                    }
+                }
+            },
+            .Err { .. } => {
+                std.sys.IoChild.abort(move child)
+                return TimedCmdResult {
+                    code: 1u8
+                    output: bytes_to_str_lossy(captured)
+                    timed_out: false
+                    truncated: truncated
+                }
+            },
+        }
+
+        if stdout_eof {
+            let sleep_ms: u64 = if rem_ns / 1_000_000u64 < SANDBOX_EOF_SLEEP_MS {
+                let m: u64 = rem_ns / 1_000_000u64
+                if m == 0u64 { 1u64 } else { m }
+            } else {
+                SANDBOX_EOF_SLEEP_MS
+            }
+            std.sys.Clock.sleep(std.time.millis(sleep_ms.to_i64()))
+        }
+    }
+}

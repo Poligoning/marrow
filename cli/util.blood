@@ -876,8 +876,33 @@ priv fn is_reserved_stage_pkg_name(name: str) -> bool {
         || lo == "wire"
         || lo == "prim"
         || lo == "abi_vtable"
+        || lo == "sys"
+        || lo == "runtime"
+        || lo == "cli"
+        || lo == "agent"
+        || lo == "std"
+        || lo == "blood"
         || lo == "fused_pack"
         || lo == FUSE_CONTENT_EXPORTER_PKG
+}
+
+/// Returns `true` when `name` collides (ASCII case-insensitively) with a reserved
+/// runtime/compiler package or any Marrow SDK/engine/tooling workspace package
+/// (all tiers except Tier 6 example mods).
+priv fn is_sdk_or_internal_pkg_name(name: str) -> bool {
+    let lo: str = prim.ascii_to_lower(name)
+    if is_reserved_stage_pkg_name(lo) || is_sdk_dep_name(lo) {
+        return true
+    }
+    match package_tier(lo, false) {
+        .Some(t) => t != 6u32,
+        .None => false,
+    }
+}
+
+priv fn is_own_sdk_kit_member(src_member_rel: str, pkg_name: str) -> bool {
+    (src_member_rel == "kits/vanilla" && pkg_name == "kit_vanilla")
+        || (src_member_rel == "kits/studio" && pkg_name == "kit_studio")
 }
 
 priv fn stage_is_abs_or_drive_path(path: str) -> bool {
@@ -1072,7 +1097,7 @@ priv fn stage_collect_inner_pkgs(
         if is_reserved_stage_pkg_name(name_lo) {
             return .Err("${file}: inner package name '${parsed.name}' collides with a reserved Marrow package")
         }
-        if is_sdk_dep_name(parsed.name) || is_sdk_dep_name(name_lo) {
+        if is_sdk_or_internal_pkg_name(parsed.name) {
             return .Err("${file}: inner package name '${parsed.name}' collides with a Marrow SDK package")
         }
         if staged_names.lookup(parsed.name) is .Some(_) {
@@ -1297,54 +1322,13 @@ priv fn stage_sdk_and_mods_workspace_impl(
     let abs_sdk_root: str = resolve_abs_path(sdk_root)
     let staged_names: Map<str, bool> = Map.new<str, bool>()
     let staged_names_lower: Map<str, str> = Map.new<str, str>()
+    let root_names_lower: Map<str, str> = Map.new<str, str>()
     let inner_names_lower: Map<str, str> = Map.new<str, str>()
     let staged_rels: Map<str, bool> = Map.new<str, bool>()
     let seed_deps: Vec<str> = Vec.new<str>()
 
-    let parsed_mods: Vec<StageModParsed> = Vec.with_capacity<StageModParsed>(mod_dirs.len())
-    let pmi: u64 = 0u64
-    while pmi < mod_dirs.len() {
-        let mdir: str = mod_dirs[pmi]
-        let pkg_path: str = pjoin(mdir, "package.blood")
-        let .Some(pkg_src) = fs_read_text(pkg_path) else {
-            return .Err("missing package.blood in '${mdir}'")
-        }
-        let parsed: ParsedPkg = parse_package_blood(pkg_src)
-        let pkg_name: str = if parsed.name.len() > 0u64 {
-            parsed.name.clone()
-        } else {
-            sanitize_ident(pbase(mdir))
-        }
-        let src_member_rel: str = match rel_dir_from_root(resolve_abs_path(mdir), abs_sdk_root) {
-            .Some(r) => doc_normalize_path(r),
-            .None => "",
-        }
-        staged_names.insert(pkg_name.clone(), true)
-        let pkg_lo: str = prim.ascii_to_lower(pkg_name)
-        if staged_names_lower.lookup(pkg_lo) is .None {
-            staged_names_lower.insert(move pkg_lo, pkg_name.clone())
-        }
-        if src_member_rel.len() > 0u64 {
-            staged_rels.insert(src_member_rel.clone(), true)
-        }
-        let di: u64 = 0u64
-        while di < parsed.deps.len() {
-            seed_deps.push(parsed.deps[di].clone())
-            di += 1u64
-        }
-        parsed_mods.push(StageModParsed {
-            dir: mdir.clone()
-            pkg_src: move pkg_src
-            parsed: move parsed
-            pkg_name: move pkg_name
-            src_member_rel: move src_member_rel
-            inner: Vec.new<StageInnerPkg>()
-        })
-        pmi += 1u64
-    }
-
-    // Register all core SDK package names before validating inner path deps so
-    // inner packages cannot collide with any outer mod or core SDK package.
+    // Register all core SDK package names before validating root mods and inner
+    // path deps so a user mod can never shadow a core SDK package.
     let sdk_rels: Vec<str> = sdk_stage_rel_dirs()
     let sdk_pkg_srcs: Vec<str> = Vec.with_capacity<str>(sdk_rels.len())
     let si: u64 = 0u64
@@ -1370,6 +1354,65 @@ priv fn stage_sdk_and_mods_workspace_impl(
         }
         sdk_pkg_srcs.push(move sdk_pkg_src)
         si += 1u64
+    }
+
+    let parsed_mods: Vec<StageModParsed> = Vec.with_capacity<StageModParsed>(mod_dirs.len())
+    let pmi: u64 = 0u64
+    while pmi < mod_dirs.len() {
+        let mdir: str = mod_dirs[pmi]
+        let pkg_path: str = pjoin(mdir, "package.blood")
+        let .Some(pkg_src) = fs_read_text(pkg_path) else {
+            return .Err("missing package.blood in '${mdir}'")
+        }
+        if package_blood_policy_error(pkg_src) is .Some(reason) {
+            return .Err("refusing '${pkg_path}': ${reason}")
+        }
+        let parsed: ParsedPkg = parse_package_blood(pkg_src)
+        let pkg_name: str = if parsed.name.len() > 0u64 {
+            parsed.name.clone()
+        } else {
+            sanitize_ident(pbase(mdir))
+        }
+        let src_member_rel: str = match rel_dir_from_root(resolve_abs_path(mdir), abs_sdk_root) {
+            .Some(r) => doc_normalize_path(r),
+            .None => "",
+        }
+        let pkg_lo: str = prim.ascii_to_lower(pkg_name)
+        let own_kit: bool = is_own_sdk_kit_member(src_member_rel, pkg_name)
+        if !own_kit {
+            if is_reserved_stage_pkg_name(pkg_lo) {
+                return .Err("${pkg_path}: mod package name '${pkg_name}' collides with a reserved Marrow package")
+            }
+            if is_sdk_or_internal_pkg_name(pkg_lo) {
+                return .Err("${pkg_path}: mod package name '${pkg_name}' collides with a Marrow SDK package")
+            }
+        }
+        if staged_names.lookup(pkg_name) is .Some(_) {
+            return .Err("${pkg_path}: mod package name '${pkg_name}' collides with staged package '${pkg_name}'")
+        }
+        if staged_names_lower.lookup(pkg_lo) is .Some(existing) {
+            return .Err("${pkg_path}: mod package name '${pkg_name}' collides with staged package '${existing}'")
+        }
+        staged_names.insert(pkg_name.clone(), true)
+        staged_names_lower.insert(pkg_lo.clone(), pkg_name.clone())
+        root_names_lower.insert(move pkg_lo, pkg_path.clone())
+        if src_member_rel.len() > 0u64 {
+            staged_rels.insert(src_member_rel.clone(), true)
+        }
+        let di: u64 = 0u64
+        while di < parsed.deps.len() {
+            seed_deps.push(parsed.deps[di].clone())
+            di += 1u64
+        }
+        parsed_mods.push(StageModParsed {
+            dir: mdir.clone()
+            pkg_src: move pkg_src
+            parsed: move parsed
+            pkg_name: move pkg_name
+            src_member_rel: move src_member_rel
+            inner: Vec.new<StageInnerPkg>()
+        })
+        pmi += 1u64
     }
 
     let imi: u64 = 0u64
@@ -1442,11 +1485,15 @@ priv fn stage_sdk_and_mods_workspace_impl(
             let erel: str = extra_rels[ei]
             let src_pkg_dir: str = pjoin(sdk_root, erel)
             let extra_pkg_src: str = ""
-            if inner_names_lower.len() > 0u64 {
+            if inner_names_lower.len() > 0u64 || root_names_lower.len() > 0u64 {
                 if fs_read_text(pjoin(src_pkg_dir, "package.blood")) is .Some(epsrc) {
                     let ep: ParsedPkg = parse_package_blood(epsrc)
                     if ep.name.len() > 0u64 {
-                        if inner_names_lower.lookup(prim.ascii_to_lower(ep.name)) is .Some(inner_file) {
+                        let ep_lo: str = prim.ascii_to_lower(ep.name)
+                        if root_names_lower.lookup(ep_lo) is .Some(root_file) {
+                            return .Err("${root_file}: mod package name collides with staged package '${ep.name}'")
+                        }
+                        if inner_names_lower.lookup(ep_lo) is .Some(inner_file) {
                             return .Err("${inner_file}: inner package name collides with staged package '${ep.name}'")
                         }
                     }

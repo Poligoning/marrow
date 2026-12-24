@@ -6,15 +6,36 @@ pub const MARROW_ARCHIVE_MAGIC: str = "MRWPKG01"
 /// Maximum number of ZIP entries permitted inside a `.marrow` package archive.
 pub const MAX_ARCHIVE_ENTRIES: u32 = 4096u32
 
+/// Maximum number of ZIP entries permitted inside an `assets` `.zip` archive.
+pub const MAX_ASSETS_ARCHIVE_ENTRIES: u32 = 32768u32
+
 /// Maximum total declared uncompressed size (`64 MiB`) for a `.marrow` archive.
 pub const MAX_ARCHIVE_BYTES: u64 = 67_108_864u64
+
+/// Maximum total declared uncompressed size (`64 MiB`) for an `assets` `.zip` archive.
+pub const MAX_ASSETS_ARCHIVE_BYTES: u64 = 67_108_864u64
 
 /// Maximum uncompressed size (`1 MiB`) permitted for `marrow.blood` inside an archive.
 pub const MAX_MANIFEST_BYTES: u64 = 1_048_576u64
 
-/// Maximum DEFLATE expansion ratio permitted when reading `marrow.blood`.
-pub const MAX_ARCHIVE_RATIO: u32 = 100u32
+/// Maximum DEFLATE expansion ratio permitted for archives and entries above the small-file floor.
+pub const MAX_ARCHIVE_RATIO: u32 = 25u32
 
+/// Small-file uncompressed size floor (`4 KiB`) exempt from the `MAX_ARCHIVE_RATIO` check
+/// so tiny JSON, text, and manifest files are not rejected for normal DEFLATE overhead/runs.
+pub const ARCHIVE_RATIO_FLOOR_BYTES: u64 = 4096u64
+
+/// Per-entry uncompressed size floor (`256 KiB`) for `assets` `.zip` entries before the strict
+/// `MAX_ARCHIVE_RATIO` (`25:1`) applies; entries between `ARCHIVE_RATIO_FLOOR_BYTES` and this
+/// floor are still capped at `MAX_ASSETS_SMALL_ENTRY_RATIO` and the whole archive stays `<= 25:1`.
+pub const ASSETS_RATIO_FLOOR_BYTES: u64 = 262_144u64
+
+/// Hard per-entry DEFLATE expansion ratio cap for `assets` `.zip` entries between
+/// `ARCHIVE_RATIO_FLOOR_BYTES` and `ASSETS_RATIO_FLOOR_BYTES` (covers small flat or
+/// metadata-heavy PNG textures while still rejecting compressed bombs).
+pub const MAX_ASSETS_SMALL_ENTRY_RATIO: u32 = 50u32
+
+priv const SMALL_MANIFEST_READ_RATIO: u32 = 100u32
 priv const ZIP_FLAG_ENCRYPTED: u16 = 0x0001u16
 priv const ZIP_FLAG_DATA_DESC: u16 = 0x0008u16
 priv const ZIP_FLAG_PATCHED: u16 = 0x0020u16
@@ -24,6 +45,7 @@ priv const ZIP_FLAG_UNSUPPORTED_MASK: u16 = ZIP_FLAG_ENCRYPTED | ZIP_FLAG_PATCHE
 priv const ZIP_METHOD_STORED: u16 = 0u16
 priv const ZIP_METHOD_DEFLATE: u16 = 8u16
 priv const ZIP_SIG_LOCAL: u32 = 0x0403_4B50u32
+priv const ZIP_SIG_EOCD: u32 = 0x0605_4B50u32
 priv const ZIP_LOCAL_HDR_LEN: u64 = 30u64
 priv const ZIP_CD_HDR_LEN: u64 = 46u64
 priv const ZIP64_SENTINEL_U32: u32 = 0xFFFF_FFFFu32
@@ -31,6 +53,16 @@ priv const UNIX_MODE_MASK: u32 = 0xF000u32
 priv const UNIX_MODE_DIR: u32 = 0x4000u32
 priv const UNIX_MODE_REG: u32 = 0x8000u32
 priv const U64_MAX_VAL: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+priv const MAX_SPAN_OFFSET: u64 = 0x0000_FFFF_FFFF_FFFFu64
+
+priv fn starts_with_ci(name: [u8], prefix_lower: [u8]) -> bool {
+    let n: u64 = name.len()
+    let m: u64 = prefix_lower.len()
+    if n < m {
+        return false
+    }
+    prim.ascii_eq_ignore_case(name[0u64..m], prefix_lower)
+}
 
 priv fn ends_with_ci(name: [u8], suffix_lower: [u8]) -> bool {
     let n: u64 = name.len()
@@ -41,16 +73,102 @@ priv fn ends_with_ci(name: [u8], suffix_lower: [u8]) -> bool {
     prim.ascii_eq_ignore_case(name[n - m..n], suffix_lower)
 }
 
-priv fn has_versioned_so_ext(name: [u8]) -> bool {
+priv fn has_nonempty_ext_ci(base: [u8], ext_lower: [u8]) -> bool {
+    base.len() > ext_lower.len() && ends_with_ci(base, ext_lower)
+}
+
+priv fn contains_ci_slice(hay: [u8], needle_lower: [u8]) -> bool {
+    let n: u64 = hay.len()
+    let m: u64 = needle_lower.len()
+    if m == 0u64 {
+        return true
+    }
+    if n < m {
+        return false
+    }
+    let i: u64 = 0u64
+    while i + m <= n {
+        if prim.ascii_eq_ignore_case(hay[i..i + m], needle_lower) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn basename_start(name: [u8]) -> u64 {
     let n: u64 = name.len()
     let base: u64 = 0u64
-    let scan: u64 = 0u64
-    while scan < n {
-        if name[scan] == '/' {
-            base = scan + 1u64
+    let i: u64 = 0u64
+    while i < n {
+        if name[i] == '/' {
+            base = i + 1u64
         }
-        scan += 1u64
+        i += 1u64
     }
+    base
+}
+
+priv fn has_dot_or_excluded_segment(name: [u8], reject_build_dirs: bool) -> bool {
+    let n: u64 = name.len()
+    if reject_build_dirs {
+        if starts_with_ci(name, "build/")
+            || starts_with_ci(name, "dist/")
+            || starts_with_ci(name, "target/")
+        {
+            return true
+        }
+    }
+    let seg_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if i == seg_start && name[i] == '.' {
+            return true
+        }
+        if name[i] == '/' {
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn is_allowed_notice_basename(base: [u8]) -> bool {
+    let is_notice: bool = starts_with_ci(base, "license")
+        || starts_with_ci(base, "notice")
+        || starts_with_ci(base, "third_party")
+        || starts_with_ci(base, "attribution")
+        || starts_with_ci(base, "copying")
+    if !is_notice {
+        return false
+    }
+    let has_dot: bool = false
+    let i: u64 = 0u64
+    while i < base.len() {
+        let c: u8 = base[i]
+        let ok: bool = (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9')
+            || c == '_'
+            || c == '-'
+            || c == '.'
+        if !ok {
+            return false
+        }
+        if c == '.' {
+            has_dot = true
+        }
+        i += 1u64
+    }
+    if !has_dot {
+        return true
+    }
+    has_nonempty_ext_ci(base, ".txt") || has_nonempty_ext_ci(base, ".md")
+}
+
+priv fn has_versioned_so_ext(name: [u8]) -> bool {
+    let n: u64 = name.len()
+    let base: u64 = basename_start(name)
     if n - base < 5u64 {
         return false
     }
@@ -106,6 +224,85 @@ pub fn has_forbidden_binary_ext(name: [u8]) -> bool {
         || ends_with_ci(trimmed, ".wasm")
 }
 
+/// Returns `true` if `name` is permitted as a regular file inside a source-only
+/// `.marrow` code archive.
+///
+/// Permits `.blood` sources (excluding `workspace.blood` and `build.blood` at any
+/// depth), root `import.bcfg`, `.md`/`.txt` documentation, and extensionless or
+/// `.md`/`.txt` license/notice files (`LICENSE*`, `NOTICE*`, `THIRD_PARTY*`,
+/// `ATTRIBUTION*`, `COPYING*`). Rejects unsafe paths, dot-prefixed segments,
+/// `build/`/`dist/`/`target/` trees, C/native sources, scripts, binaries, and
+/// asset payloads.
+pub fn is_allowed_marrow_entry_path(name: [u8]) -> bool {
+    if !is_safe_archive_path(name) || has_forbidden_binary_ext(name) {
+        return false
+    }
+    if has_dot_or_excluded_segment(name, true) {
+        return false
+    }
+    let bstart: u64 = basename_start(name)
+    let base: [u8] = name[bstart..name.len()]
+    if base.len() == 0u64 {
+        return false
+    }
+    if prim.ascii_eq_ignore_case(base, "workspace.blood")
+        || prim.ascii_eq_ignore_case(base, "build.blood")
+    {
+        return false
+    }
+    if bstart == 0u64 && prim.ascii_eq_ignore_case(base, "import.bcfg") {
+        return true
+    }
+    if has_nonempty_ext_ci(base, ".blood")
+        || has_nonempty_ext_ci(base, ".md")
+        || has_nonempty_ext_ci(base, ".txt")
+    {
+        return true
+    }
+    is_allowed_notice_basename(base)
+}
+
+/// Returns `true` if `name` is permitted as a regular file inside a Marrow
+/// `assets` `.zip` archive.
+///
+/// Permits `.png`, `.mcmeta`, `.json`, `.ogg`, `.md`, `.txt`, `.lang`, `.fsh`,
+/// `.vsh`, and `.glsl` files, Wavefront `.obj`/`.mtl` 3D models strictly under
+/// `assets/<ns>/models/`, and extensionless or `.md`/`.txt` license/notice files
+/// (`LICENSE*`, `NOTICE*`, `THIRD_PARTY*`, `ATTRIBUTION*`, `COPYING*`). Rejects
+/// unsafe paths, dot-prefixed segments, `.blood` sources, scripts, and binaries.
+pub fn is_allowed_asset_entry_path(name: [u8]) -> bool {
+    if !is_safe_archive_path(name) || has_forbidden_binary_ext(name) {
+        return false
+    }
+    if has_dot_or_excluded_segment(name, false) {
+        return false
+    }
+    let bstart: u64 = basename_start(name)
+    let base: [u8] = name[bstart..name.len()]
+    if base.len() == 0u64 {
+        return false
+    }
+    if has_nonempty_ext_ci(base, ".png")
+        || has_nonempty_ext_ci(base, ".mcmeta")
+        || has_nonempty_ext_ci(base, ".json")
+        || has_nonempty_ext_ci(base, ".ogg")
+        || has_nonempty_ext_ci(base, ".md")
+        || has_nonempty_ext_ci(base, ".txt")
+        || has_nonempty_ext_ci(base, ".lang")
+        || has_nonempty_ext_ci(base, ".fsh")
+        || has_nonempty_ext_ci(base, ".vsh")
+        || has_nonempty_ext_ci(base, ".glsl")
+    {
+        return true
+    }
+    if has_nonempty_ext_ci(base, ".obj") || has_nonempty_ext_ci(base, ".mtl") {
+        // Restrict Wavefront models to assets/<ns>/models/... so stray root/data
+        // COFF .obj files cannot pass the asset allowlist.
+        return starts_with_ci(name, "assets/") && contains_ci_slice(name[0u64..bstart], "/models/")
+    }
+    is_allowed_notice_basename(base)
+}
+
 priv fn is_safe_archive_path(name: [u8]) -> bool {
     if !zip.is_safe_rel_path(name) {
         return false
@@ -154,11 +351,23 @@ priv fn normalize_archive_key(name: [u8], is_dir: bool) -> str {
     finish_utf8(b)
 }
 
+priv fn ratio_exceeds(comp: u64, uncomp: u64, max_ratio: u32) -> bool {
+    if uncomp == 0u64 {
+        return false
+    }
+    if comp == 0u64 || max_ratio == 0u32 {
+        return true
+    }
+    let ratio: u64 = max_ratio.to_u64()
+    comp <= U64_MAX_VAL / ratio && uncomp > comp * ratio
+}
+
 priv fn validate_entry_limits_and_lfh(
     raw: [u8],
     e: zip.ZipEntry,
     cd_name: [u8],
     min_cd_off: u64,
+    is_assets: bool,
 ) -> u64 fails { ManifestError } {
     if e.is_symlink || (e.flags & ZIP_FLAG_UNSUPPORTED_MASK) != 0u16 {
         fail ManifestError.Syntax { line: 0u32 }
@@ -186,12 +395,18 @@ priv fn validate_entry_limits_and_lfh(
         }
     }
     if e.uncomp_size > 0u64 {
-        let ratio: u64 = MAX_ARCHIVE_RATIO.to_u64()
         if e.comp_size == 0u64 {
             fail ManifestError.Syntax { line: 0u32 }
         }
-        if e.comp_size <= U64_MAX_VAL / ratio && e.uncomp_size > e.comp_size * ratio {
-            fail ManifestError.Syntax { line: 0u32 }
+        if e.uncomp_size > ARCHIVE_RATIO_FLOOR_BYTES {
+            let entry_cap: u32 = if is_assets && e.uncomp_size <= ASSETS_RATIO_FLOOR_BYTES {
+                MAX_ASSETS_SMALL_ENTRY_RATIO
+            } else {
+                MAX_ARCHIVE_RATIO
+            }
+            if ratio_exceeds(e.comp_size, e.uncomp_size, entry_cap) {
+                fail ManifestError.Syntax { line: 0u32 }
+            }
         }
     }
 
@@ -261,30 +476,36 @@ priv fn bytes_to_utf8_or_err(raw: [u8]) -> str fails { ManifestError } {
     }
 }
 
-/// Validates a source-only `MRWPKG01` `.marrow` ZIP archive and returns its parsed
-/// root `marrow.blood` manifest.
-///
-/// Opens `raw` via `zip.open_zip` with bounded entry count and uncompressed size,
-/// verifies Local File Header parity, expansion ratio, and non-overlapping payload
-/// spans for every entry, rejects prepended polyglot bytes, unsafe/traversal paths,
-/// Windows-ambiguous trailing dots/spaces or colons, non-UTF-8 or case-insensitively
-/// duplicate entry names, file/directory path collisions, Unix symlinks and special
-/// files, encrypted or unsupported entries, and precompiled binaries (`.dll`, `.so`,
-/// `.so.<ver>`, `.dylib`, `.exe`, `.class`, `.jar`, `.wasm`). Extracts, parses, and
-/// SemVer-validates the root `marrow.blood` entry (checking CRC-32 and expansion
-/// ratio).
-///
-/// Fails with `ManifestError.MissingField { line: 0 }` when `marrow.blood` is absent,
-/// `ManifestError.Syntax { line: 0 }` for malformed/disallowed archives, or the exact
-/// `ManifestError` returned by `parse_manifest` / `validate_dep_reqs`.
-pub fn validate_marrow_archive(raw: [u8]) -> ModManifest fails { ManifestError } {
+priv struct ValidatedZip {
+    priv arch: zip.ZipArchive
+    priv manifest_idx: Option<u64>
+    priv file_count: u64
+}
+
+priv fn validate_zip_archive_common(
+    raw: [u8],
+    max_entries: u32,
+    max_bytes: u64,
+    is_assets: bool,
+) -> ValidatedZip fails { ManifestError } {
     let arch: zip.ZipArchive = try {
-        zip.open_zip(raw, MAX_ARCHIVE_ENTRIES, MAX_ARCHIVE_BYTES)?
+        zip.open_zip(raw, max_entries, max_bytes)?
     } catch {
         _ => fail ManifestError.Syntax { line: 0u32 },
     }
 
     let n: u64 = arch.entries.len()
+    if n > 0xFFFFu64 {
+        fail ManifestError.Syntax { line: 0u32 }
+    }
+    if n == 0u64 {
+        // Reject prepended polyglot bytes before an empty EOCD record.
+        if raw.len() < 22u64 || wire.get_u32_le(raw, 0u64) != ZIP_SIG_EOCD {
+            fail ManifestError.Syntax { line: 0u32 }
+        }
+        return ValidatedZip { arch: move arch, manifest_idx: .None, file_count: 0u64 }
+    }
+
     let min_cd_off: u64 = raw.len()
     let mi: u64 = 0u64
     while mi < n {
@@ -305,18 +526,39 @@ pub fn validate_marrow_archive(raw: [u8]) -> ModManifest fails { ManifestError }
     let span_keys: Vec<u64> = Vec.with_capacity<u64>(n)
     let span_ends: Vec<u64> = Vec.with_capacity<u64>(n)
     let manifest_idx: Option<u64> = .None
+    let total_comp: u64 = 0u64
+    let total_uncomp: u64 = 0u64
     let i: u64 = 0u64
     while i < n {
         let e: zip.ZipEntry = arch.entries[i]
         let name: [u8] = zip.entry_name(raw, e)
-        let data_end: u64 = validate_entry_limits_and_lfh(raw, e, name, min_cd_off)?
+        let data_end: u64 = validate_entry_limits_and_lfh(raw, e, name, min_cd_off, is_assets)?
+        if e.local_hdr_off > MAX_SPAN_OFFSET {
+            fail ManifestError.Syntax { line: 0u32 }
+        }
+        if e.comp_size > U64_MAX_VAL - total_comp || e.uncomp_size > max_bytes - total_uncomp {
+            fail ManifestError.Syntax { line: 0u32 }
+        }
+        total_comp += e.comp_size
+        total_uncomp += e.uncomp_size
         span_keys.push((e.local_hdr_off << 16u32) | i)
         span_ends.push(data_end)
         if !is_safe_archive_path(name) {
             fail ManifestError.Syntax { line: 0u32 }
         }
-        if !e.is_dir && has_forbidden_binary_ext(name) {
-            fail ManifestError.Syntax { line: 0u32 }
+        if e.is_dir {
+            if has_dot_or_excluded_segment(name, !is_assets) {
+                fail ManifestError.Syntax { line: 0u32 }
+            }
+        } else {
+            let allowed: bool = if is_assets {
+                is_allowed_asset_entry_path(name)
+            } else {
+                is_allowed_marrow_entry_path(name)
+            }
+            if !allowed {
+                fail ManifestError.Syntax { line: 0u32 }
+            }
         }
         let _valid_utf8: str = bytes_to_utf8_or_err(name)?
         let norm: str = normalize_archive_key(name, e.is_dir)
@@ -336,47 +578,84 @@ pub fn validate_marrow_archive(raw: [u8]) -> ModManifest fails { ManifestError }
         }
         if !e.is_dir {
             file_keys.push(move norm)
-            if bytes_eq(name, "marrow.blood") {
+            if !is_assets && bytes_eq(name, "marrow.blood") {
                 manifest_idx = .Some(i)
             }
         }
         i += 1u64
     }
 
+    if total_uncomp > ARCHIVE_RATIO_FLOOR_BYTES
+        && ratio_exceeds(total_comp, total_uncomp, MAX_ARCHIVE_RATIO)
+    {
+        fail ManifestError.Syntax { line: 0u32 }
+    }
+
+    let file_count: u64 = file_keys.len()
     let fi: u64 = 0u64
-    while fi < file_keys.len() {
+    while fi < file_count {
         if seen_parents.contains(file_keys[fi]) {
             fail ManifestError.Syntax { line: 0u32 }
         }
         fi += 1u64
     }
 
-    if n > 0u64 {
-        let span_slice = span_keys.view_of_mut()
-        prim.sort_u64(mut span_slice)
-        let first_start: u64 = span_keys[0u64] >> 16u32
-        if first_start != 0u64 {
+    let span_slice = span_keys.view_of_mut()
+    prim.sort_u64(mut span_slice)
+    let first_start: u64 = span_keys[0u64] >> 16u32
+    if first_start != 0u64 {
+        fail ManifestError.Syntax { line: 0u32 }
+    }
+    let prev_end: u64 = span_ends[span_keys[0u64] & 0xFFFFu64]
+    let si: u64 = 1u64
+    while si < n {
+        let cur_start: u64 = span_keys[si] >> 16u32
+        if cur_start < prev_end {
             fail ManifestError.Syntax { line: 0u32 }
         }
-        let prev_end: u64 = span_ends[span_keys[0u64] & 0xFFFFu64]
-        let si: u64 = 1u64
-        while si < n {
-            let cur_start: u64 = span_keys[si] >> 16u32
-            if cur_start < prev_end {
-                fail ManifestError.Syntax { line: 0u32 }
-            }
-            prev_end = span_ends[span_keys[si] & 0xFFFFu64]
-            si += 1u64
-        }
+        prev_end = span_ends[span_keys[si] & 0xFFFFu64]
+        si += 1u64
     }
 
-    let idx: u64 = match manifest_idx {
+    ValidatedZip { arch: move arch, manifest_idx, file_count }
+}
+
+/// Validates a source-only `MRWPKG01` `.marrow` ZIP archive and returns its parsed
+/// root `marrow.blood` manifest.
+///
+/// Opens `raw` via `zip.open_zip` with bounded entry count and uncompressed size,
+/// verifies Local File Header parity, expansion ratio (`<= MAX_ARCHIVE_RATIO` above
+/// `ARCHIVE_RATIO_FLOOR_BYTES`, both per entry and across the whole archive), and
+/// non-overlapping payload spans for every entry, rejects prepended polyglot bytes,
+/// unsafe/traversal paths, Windows-ambiguous trailing dots/spaces or colons,
+/// dot-prefixed segments, non-UTF-8 or case-insensitively duplicate entry names,
+/// file/directory path collisions, Unix symlinks, NTFS reparse points, special
+/// files, encrypted or unsupported entries, and any file outside
+/// `is_allowed_marrow_entry_path`. Extracts, parses, and SemVer-validates the root
+/// `marrow.blood` entry (checking CRC-32 and expansion ratio).
+///
+/// Fails with `ManifestError.MissingField { line: 0 }` when `marrow.blood` is absent,
+/// `ManifestError.Syntax { line: 0 }` for malformed/disallowed archives, or the exact
+/// `ManifestError` returned by `parse_manifest` / `validate_dep_reqs`.
+pub fn validate_marrow_archive(raw: [u8]) -> ModManifest fails { ManifestError } {
+    let checked: ValidatedZip = validate_zip_archive_common(
+        raw,
+        MAX_ARCHIVE_ENTRIES,
+        MAX_ARCHIVE_BYTES,
+        false,
+    )?
+    let idx: u64 = match checked.manifest_idx {
         .Some(v) => v,
         .None => fail ManifestError.MissingField { line: 0u32 },
     }
-
+    let man_entry: zip.ZipEntry = checked.arch.entries[idx]
+    let read_ratio: u32 = if man_entry.uncomp_size <= ARCHIVE_RATIO_FLOOR_BYTES {
+        SMALL_MANIFEST_READ_RATIO
+    } else {
+        MAX_ARCHIVE_RATIO
+    }
     let manifest_bytes: Vec<u8> = try {
-        zip.read_entry(raw, arch.entries[idx], MAX_MANIFEST_BYTES, MAX_ARCHIVE_RATIO)?
+        zip.read_entry(raw, man_entry, MAX_MANIFEST_BYTES, read_ratio)?
     } catch {
         _ => fail ManifestError.Syntax { line: 0u32 },
     }
@@ -384,4 +663,26 @@ pub fn validate_marrow_archive(raw: [u8]) -> ModManifest fails { ManifestError }
     let parsed: ModManifest = parse_manifest(manifest_src)?
     validate_dep_reqs(parsed)?
     parsed
+}
+
+/// Validates a Marrow `assets` `.zip` archive and returns the number of regular file
+/// entries it contains.
+///
+/// Applies the same structural checks as `validate_marrow_archive` (bounded entry
+/// count `MAX_ASSETS_ARCHIVE_ENTRIES` and total size `MAX_ASSETS_ARCHIVE_BYTES`,
+/// Local File Header parity, non-overlapping spans, no prepended polyglot bytes,
+/// safe UTF-8 paths without traversal or dot-prefixed segments, no case-insensitive
+/// duplicates or file/directory collisions, no symlinks/reparse points/special
+/// files, no encrypted or unsupported methods, and whole-archive expansion ratio
+/// `<= MAX_ARCHIVE_RATIO` above `ARCHIVE_RATIO_FLOOR_BYTES`), enforcing
+/// `is_allowed_asset_entry_path` on every file entry and allowing per-entry ratios
+/// up to `MAX_ASSETS_SMALL_ENTRY_RATIO` only for entries `<= ASSETS_RATIO_FLOOR_BYTES`.
+pub fn validate_assets_archive(raw: [u8]) -> u64 fails { ManifestError } {
+    let checked: ValidatedZip = validate_zip_archive_common(
+        raw,
+        MAX_ASSETS_ARCHIVE_ENTRIES,
+        MAX_ASSETS_ARCHIVE_BYTES,
+        true,
+    )?
+    checked.file_count
 }

@@ -46,6 +46,26 @@ pub const CAP_ENGINE_MASK: u64 = 0x0000_FFFFu64
 pub const CAP_HOST_MASK: u64 = 0x0007_0000u64
 /// Bitmask covering all assigned capability bits (engine and host).
 pub const CAP_VALID_MASK: u64 = CAP_ENGINE_MASK | CAP_HOST_MASK
+/// Bitmask of capabilities always denied for remote server-synced and sandboxed workbench mods
+/// (`.Host` bit 9 plus privileged OS capabilities `CAP_HOST_MASK` bits `16..18`).
+pub const CAP_REMOTE_DENY_MASK: u64 = CAP_HOST | CAP_HOST_MASK
+/// Bitmask of sensitive engine capabilities requiring explicit per-join consent on remote servers
+/// (`.InputWrite`, `.MenuWrite`, `.Mic`, `.Files`) plus `.Host` (always denied remotely via
+/// `CAP_REMOTE_DENY_MASK`).
+pub const CAP_SENSITIVE_MASK: u64 = CAP_HOST | CAP_INPUT_WRITE | CAP_MENU_WRITE | CAP_MIC | CAP_FILES
+/// Default capability allowlist for sandboxed workbench mods (bits `0..8`, `12`, `13`;
+/// excludes `CAP_HOST`, `CAP_SENSITIVE_MASK`, and `CAP_HOST_MASK`).
+pub const CAP_WORKBENCH_DEFAULT_MASK: u64 = CAP_RENDER
+    | CAP_WORLD_READ
+    | CAP_WORLD_WRITE
+    | CAP_INPUT
+    | CAP_HUD
+    | CAP_ASSETS
+    | CAP_NET
+    | CAP_GEN
+    | CAP_MACHINE
+    | CAP_SAVE
+    | CAP_AUDIO
 
 /// Number of canonical lifecycle and frame hook bits (`0..45`).
 pub const HOOK_COUNT: u32 = 46u32
@@ -246,6 +266,18 @@ pub fn format_caps(mask: u64) -> str {
 /// Returns `true` if `mask` includes any privileged host capability (`CAP_HOST_MASK`).
 pub fn has_host_caps(mask: u64) -> bool {
     (mask & CAP_HOST_MASK) != 0u64
+}
+
+/// Returns `true` if `mask` includes any capability in `CAP_REMOTE_DENY_MASK`
+/// (`.Host`, `.Fs`, `.NetRaw`, or `.Process`).
+pub fn has_remote_denied_caps(mask: u64) -> bool {
+    (mask & CAP_REMOTE_DENY_MASK) != 0u64
+}
+
+/// Returns `true` if `mask` includes any capability in `CAP_SENSITIVE_MASK`
+/// (`.Host`, `.InputWrite`, `.MenuWrite`, `.Mic`, or `.Files`).
+pub fn has_sensitive_caps(mask: u64) -> bool {
+    (mask & CAP_SENSITIVE_MASK) != 0u64
 }
 
 /// Returns `true` if `mask` contains any unassigned capability bit outside `CAP_VALID_MASK`.

@@ -551,6 +551,11 @@ priv struct FuseExtraOptions {
     pub no_export_content: bool
     /// When true (`--no-vessel-patches`), emits an empty `MCPT1` table (`0` patches) instead of Vessel's AOT targets.
     pub no_vessel_patches: bool
+    /// When true (`--sandbox`), runs the strict sandbox gate, synthesizes clean `package.blood`,
+    /// forces offline local-toolchain env, and applies `60 s` build / `10 s` exporter timeouts.
+    pub sandbox: bool = false
+    /// When true (`--allow-input-write`, requires `--sandbox`), allows `.InputWrite` and `.MenuWrite`.
+    pub allow_input_write: bool = false
 }
 
 priv fn fuse_extra_opts_empty() -> FuseExtraOptions {
@@ -561,7 +566,89 @@ priv fn fuse_extra_opts_empty() -> FuseExtraOptions {
         auto_clots: Vec.new<str>()
         no_export_content: false
         no_vessel_patches: false
+        sandbox: false
+        allow_input_write: false
     }
+}
+
+priv fn fuse_is_own_sdk_kit_dir(mdir: str, sdk_root: str) -> bool needs { std.sys.Fs } {
+    if sdk_root.len() == 0u64 {
+        return false
+    }
+    let abs_sdk: str = resolve_abs_path(sdk_root)
+    let rel: str = match rel_dir_from_root(resolve_abs_path(mdir), abs_sdk) {
+        .Some(r) => doc_normalize_path(r),
+        .None => return false,
+    }
+    rel == "kits/vanilla" || rel == "kits/studio"
+}
+
+priv fn fuse_run_sandbox_gate(
+    mod_dirs: Vec<str>,
+    sdk_root: str,
+    allow_input_write: bool,
+) -> Result<(), str> needs { std.sys.Fs } {
+    let opts: SandboxOptions = SandboxOptions { allow_input_write: allow_input_write }
+    let all_v: Vec<SandboxViolation> = Vec.new<SandboxViolation>()
+    let i: u64 = 0u64
+    while i < mod_dirs.len() {
+        let mdir: str = mod_dirs[i]
+        if !fuse_is_own_sdk_kit_dir(mdir, sdk_root) {
+            let vs: Vec<SandboxViolation> = check_mod_dir_sandbox(mdir, opts)
+            let vi: u64 = 0u64
+            while vi < vs.len() {
+                let p: str = if mod_dirs.len() > 1u64 {
+                    "${doc_normalize_path(pbase(mdir))}/${vs[vi].path}"
+                } else {
+                    vs[vi].path.clone()
+                }
+                all_v.push(SandboxViolation {
+                    rule: vs[vi].rule.clone()
+                    path: move p
+                    line: vs[vi].line
+                    message: vs[vi].message.clone()
+                })
+                vi += 1u64
+            }
+        }
+        i += 1u64
+    }
+    if all_v.len() > 0u64 {
+        return .Err("sandbox check failed (${all_v.len()} violation(s)):\n${format_sandbox_violations_text(all_v)}")
+    }
+    .Ok(())
+}
+
+priv fn fuse_run_tool_cmd(
+    prog: str,
+    args: Vec<str>,
+    cwd: str,
+    sandbox: bool,
+    timeout_ms: u64,
+    label: str,
+) -> Result<(), str> needs { std.sys.Env, std.sys.Clock, std.sys.Process } {
+    if sandbox {
+        let env: Vec<str> = sandbox_blood_env()
+        let tres: TimedCmdResult = run_cmd_capture_env_timeout(prog, args, cwd, .Some(move env), timeout_ms)
+        if tres.timed_out {
+            let secs: u64 = timeout_ms / 1000u64
+            let detail: str = tres.output.trim()
+            if detail.len() > 0u64 {
+                return .Err("${label} timed out after ${secs} s (sandbox limit): ${detail}")
+            }
+            return .Err("${label} timed out after ${secs} s (sandbox limit)")
+        }
+        if tres.code != 0u8 {
+            return .Err("${label} failed (exit ${tres.code}): ${tres.output.trim()}")
+        }
+        return .Ok(())
+    }
+    let res: CmdResult = run_cmd_capture(prog, args, cwd)
+    if res.code != 0u8 {
+        let detail: str = if res.stderr.trim().len() > 0u64 { res.stderr.trim() } else { res.stdout.trim() }
+        return .Err("${label} failed (exit ${res.code}): ${detail}")
+    }
+    .Ok(())
 }
 
 priv fn fuse_extra_opts_is_empty(extra: FuseExtraOptions) -> bool {
@@ -1114,6 +1201,15 @@ priv fn fuse_mods_from_dir_with_outputs(
     match fuse_resolve_sdk_manifest_deps(sdk_root, mut mods, mut mod_dirs) {
         .Ok { .. } => (),
         .Err { error } => return empty_fuse_run_err(error),
+    }
+    if extra.sandbox {
+        if allow_host_caps {
+            return empty_fuse_run_err("--sandbox cannot be combined with --allow-host-caps")
+        }
+        match fuse_run_sandbox_gate(mod_dirs, sdk_root, extra.allow_input_write) {
+            .Ok { .. } => (),
+            .Err { error } => return empty_fuse_run_err(error),
+        }
     }
     let parse_ns: u64 = std.sys.Clock.now() - t_parse0
 
@@ -5793,6 +5889,7 @@ priv fn emit_and_build_fused_bmod(
     export_dir: str,
     no_export_content: bool,
     db_dir: str,
+    sandbox: bool,
 ) -> Result<FusedBuildOutput, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
     let t_stage0: u64 = std.sys.Clock.now()
     fs_remove_tree_quiet(ws_dir)
@@ -5801,6 +5898,26 @@ priv fn emit_and_build_fused_bmod(
     let staged: StagedWorkspace = match stage_sdk_and_mods_workspace_for_fuse(ws_dir, sdk_root, stage_mod_dirs) {
         .Ok { value } => move value,
         .Err { error } => return .Err(move error),
+    }
+    if sandbox {
+        let sbi: u64 = 0u64
+        while sbi < staged.mods.len() {
+            if sbi < stage_mod_dirs.len() && !fuse_is_own_sdk_kit_dir(stage_mod_dirs[sbi], sdk_root) {
+                let spkg_path: str = pjoin_os(staged.mods[sbi].staged_dir, "package.blood")
+                let .Some(spkg_src) = fs_read_text(spkg_path) else {
+                    return .Err("missing staged package.blood at '${spkg_path}'")
+                }
+                let parsed_sb: SandboxPkg = match parse_sandbox_package_blood(spkg_src) {
+                    .Ok { value } => move value,
+                    .Err { error } => return .Err("sandbox rejected staged package.blood for '${staged.mods[sbi].pkg_name}': ${error}"),
+                }
+                let clean_pkg: str = synthesize_sandbox_package_blood(parsed_sb)
+                if !fs_write_text(spkg_path, clean_pkg) {
+                    return .Err("failed to write synthesized package.blood at '${spkg_path}'")
+                }
+            }
+            sbi += 1u64
+        }
     }
 
     let mod_namespaces: Vec<str> = Vec.filled<str>(mods.len(), "")
@@ -5953,13 +6070,15 @@ priv fn emit_and_build_fused_bmod(
         "".clone()
     }
     let cache_on: bool = cache_root.len() > 0u64 && tree_digest.len() > 0u64
+    let compile_kind: str = if sandbox { "compile-sandbox" } else { "compile" }
+    let export_kind: str = if sandbox { "export-sandbox" } else { "export" }
     let compile_key: str = if cache_on {
-        fuse_cache_key_from_digest(tree_digest.clone(), "compile", mc_ver, allow_host_caps, bargs)
+        fuse_cache_key_from_digest(tree_digest.clone(), compile_kind, mc_ver, allow_host_caps, bargs)
     } else {
         "".clone()
     }
     let export_key: str = if cache_on && want_export {
-        fuse_cache_key_from_digest(tree_digest.clone(), "export", mc_ver, allow_host_caps, eargs)
+        fuse_cache_key_from_digest(tree_digest.clone(), export_kind, mc_ver, allow_host_caps, eargs)
     } else {
         "".clone()
     }
@@ -5981,10 +6100,9 @@ priv fn emit_and_build_fused_bmod(
     let bmod_bytes: Vec<u8> = match cached_bmod {
         .Some(bytes) => move bytes,
         .None => {
-            let res: CmdResult = run_cmd_capture(abs_blood, bargs, abs_ws)
-            if res.code != 0u8 {
-                let detail: str = if res.stderr.trim().len() > 0u64 { res.stderr.trim() } else { res.stdout.trim() }
-                return .Err("blood build fused_pack --cdylib failed (exit ${res.code}): ${detail}")
+            match fuse_run_tool_cmd(abs_blood, bargs, abs_ws, sandbox, SANDBOX_BUILD_TIMEOUT_MS, "blood build fused_pack --cdylib") {
+                .Ok { .. } => (),
+                .Err { error } => return .Err(move error),
             }
             match fs_read_bytes(abs_out) {
                 .Some(bytes) => {
@@ -6056,10 +6174,9 @@ priv fn emit_and_build_fused_bmod(
             }
         }
         if !export_hit {
-            let eres: CmdResult = run_cmd_capture(abs_blood, eargs, abs_ws)
-            if eres.code != 0u8 {
-                let detail: str = if eres.stderr.trim().len() > 0u64 { eres.stderr.trim() } else { eres.stdout.trim() }
-                return .Err("blood build ${FUSE_CONTENT_EXPORTER_PKG}.main failed (exit ${eres.code}): ${detail}")
+            match fuse_run_tool_cmd(abs_blood, eargs, abs_ws, sandbox, SANDBOX_BUILD_TIMEOUT_MS, "blood build ${FUSE_CONTENT_EXPORTER_PKG}.main") {
+                .Ok { .. } => (),
+                .Err { error } => return .Err(move error),
             }
 
             fs_remove_tree_quiet(export_dir)
@@ -6067,10 +6184,9 @@ priv fn emit_and_build_fused_bmod(
                 return .Err("failed to create content export output directory '${export_dir}'")
             }
             let abs_exp_dir: str = resolve_abs_path(export_dir)
-            let xres: CmdResult = run_cmd_capture(abs_exp_bin, Vec.new<str>(), abs_exp_dir)
-            if xres.code != 0u8 {
-                let detail: str = if xres.stderr.trim().len() > 0u64 { xres.stderr.trim() } else { xres.stdout.trim() }
-                return .Err("content_exporter failed (exit ${xres.code}): ${detail}")
+            match fuse_run_tool_cmd(abs_exp_bin, Vec.new<str>(), abs_exp_dir, sandbox, SANDBOX_EXPORTER_TIMEOUT_MS, "content_exporter") {
+                .Ok { .. } => (),
+                .Err { error } => return .Err(move error),
             }
 
             let vi: u64 = 0u64
@@ -6525,6 +6641,23 @@ priv fn compile_mods_to_bmod_with_db(
     export_dir: str,
     db_dir: str,
 ) -> Result<FusedBuildOutput, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    compile_mods_to_bmod_with_opts(mods_dir, mc_ver, sdk_dir, allow_host_caps, release, export_dir, db_dir, false, false)
+}
+
+priv fn compile_mods_to_bmod_with_opts(
+    mods_dir: str,
+    mc_ver: str,
+    sdk_dir: str,
+    allow_host_caps: bool,
+    release: bool,
+    export_dir: str,
+    db_dir: str,
+    sandbox: bool,
+    allow_input_write: bool,
+) -> Result<FusedBuildOutput, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    if sandbox && allow_host_caps {
+        return .Err("--sandbox cannot be combined with --allow-host-caps")
+    }
     let t0: u64 = std.sys.Clock.now()
     let mods: Vec<manifest.ModManifest> = Vec.new<manifest.ModManifest>()
     let mod_dirs: Vec<str> = Vec.new<str>()
@@ -6542,6 +6675,12 @@ priv fn compile_mods_to_bmod_with_db(
     match fuse_resolve_sdk_manifest_deps(sdk_root, mut mods, mut mod_dirs) {
         .Ok { .. } => (),
         .Err { error } => return .Err(move error),
+    }
+    if sandbox {
+        match fuse_run_sandbox_gate(mod_dirs, sdk_root, allow_input_write) {
+            .Ok { .. } => (),
+            .Err { error } => return .Err(move error),
+        }
     }
     match manifest.check_sdk_compat(mods, wire.MARROW_VERSION) {
         .Ok { .. } => (),
@@ -6606,6 +6745,7 @@ priv fn compile_mods_to_bmod_with_db(
         export_dir,
         export_dir.len() == 0u64,
         db_dir,
+        sandbox,
     ) {
         .Ok { value } => {
             let out: FusedBuildOutput = move value
@@ -6670,7 +6810,7 @@ priv fn fuse_compile_mods_dir_with_outputs_and_db(
         }
     }
     let t_compile0: u64 = std.sys.Clock.now()
-    let build_out: FusedBuildOutput = match compile_mods_to_bmod_with_db(
+    let build_out: FusedBuildOutput = match compile_mods_to_bmod_with_opts(
         mods_dir,
         mc_ver,
         sdk_dir,
@@ -6678,6 +6818,8 @@ priv fn fuse_compile_mods_dir_with_outputs_and_db(
         release,
         export_dir,
         db_dir,
+        extra.sandbox,
+        extra.allow_input_write,
     ) {
         .Ok { value } => move value,
         .Err { error } => return empty_fuse_run_err(error),
@@ -6696,6 +6838,8 @@ priv fn fuse_compile_mods_dir_with_outputs_and_db(
         auto_clots: move merged_auto
         no_export_content: extra.no_export_content
         no_vessel_patches: extra.no_vessel_patches
+        sandbox: extra.sandbox
+        allow_input_write: extra.allow_input_write
     }
     let default_sdk: str = find_sdk_workspace_ancestor(mods_dir) ?? ""
     let use_default_assemble: bool = sdk_dir.len() == 0u64
@@ -6963,7 +7107,7 @@ priv fn fuse_take_flag_val(args: Vec<str>, mut i: u64, flag: str) -> Result<str,
     .Ok(move v)
 }
 
-priv const FUSE_HELP_USAGE: str = "usage: marrow fuse [--compile] <mod-or-mods-dir> -o <out.clot> [--mc 26.4.1] [--sdk <dir>] [--db <dir>] [--merge-clot <path>]... [--assets-dir <dir>]... [--assets-from <dir>|--include-upstream <dir>]... [--no-export-content] [--no-vessel-patches] [--lock <marrow.lock>] [--dispatch <generated_dispatch.blood>] [--release|--dev] [--opt=0|2] [--allow-host-caps] [--include-c-tags] [--timings] [--json]"
+priv const FUSE_HELP_USAGE: str = "usage: marrow fuse [--compile] <mod-or-mods-dir> -o <out.clot> [--mc 26.4.1] [--sdk <dir>] [--db <dir>] [--merge-clot <path>]... [--assets-dir <dir>]... [--assets-from <dir>|--include-upstream <dir>]... [--no-export-content] [--no-vessel-patches] [--lock <marrow.lock>] [--dispatch <generated_dispatch.blood>] [--release|--dev] [--opt=0|2] [--sandbox] [--allow-input-write] [--allow-host-caps] [--include-c-tags] [--timings] [--json]"
 
 priv fn cmd_fuse(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
     let as_json: bool = has_flag(args, "--json")
@@ -7102,6 +7246,10 @@ priv fn cmd_fuse(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
                     return 2u8
                 },
             }
+        } else if a == "--sandbox" {
+            extra.sandbox = true
+        } else if a == "--allow-input-write" {
+            extra.allow_input_write = true
         } else if a == "--allow-host-caps" {
             allow_host = true
         } else if a == "--include-c-tags" {
@@ -7120,9 +7268,21 @@ priv fn cmd_fuse(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
         }
         i += 1u64
     }
+    if extra.allow_input_write && !extra.sandbox {
+        cli_err_out(as_json, "--allow-input-write requires --sandbox")
+        return 2u8
+    }
+    if extra.sandbox && allow_host {
+        cli_err_out(as_json, "--sandbox cannot be combined with --allow-host-caps")
+        return 2u8
+    }
     if c_tags_only {
         if compile_mode {
             cli_err_out(as_json, "--c-tags-only cannot be combined with --compile")
+            return 2u8
+        }
+        if extra.sandbox {
+            cli_err_out(as_json, "--c-tags-only cannot be combined with --sandbox")
             return 2u8
         }
         if !fuse_extra_opts_is_empty(extra) {
